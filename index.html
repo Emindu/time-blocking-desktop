@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Track and guard your time on desktop apps." />
+    <title>Time Guardian</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <main class="app">
+
+      <!-- ── Header ── -->
+      <header class="topbar">
+        <div>
+          <h1>Time Guardian</h1>
+          <p class="subtitle">Focus, track, and stay in control.</p>
+        </div>
+        <div class="current-app" id="current-app">
+          <span class="dot"></span>
+          <span id="current-app-text">Detecting active window…</span>
+        </div>
+      </header>
+
+      <!-- ── Tabs ── -->
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="tab-dashboard">Dashboard</button>
+        <button class="tab-btn" data-tab="tab-apps">App Usage</button>
+        <button class="tab-btn" data-tab="tab-weekly">Weekly</button>
+        <button class="tab-btn" data-tab="tab-monthly">Monthly</button>
+      </div>
+
+      <!-- ── Dashboard Tab ── -->
+      <div class="tab-content active" id="tab-dashboard">
+      <div class="dashboard-grid">
+        <div class="dashboard-col-left">
+          <!-- ── Focus session control ── -->
+          <section class="panel focus-panel">
+        <div id="focus-idle">
+          <form class="focus-form" id="focus-form">
+            <div class="focus-form-top">
+              <input type="text" id="focus-title" placeholder="What are you working on?" required autocomplete="off" />
+              <div class="segmented-control" id="focus-label-toggle">
+                <button type="button" class="segment active" data-value="Work">Work</button>
+                <button type="button" class="segment" data-value="Personal">Personal</button>
+              </div>
+              <button type="submit" class="primary-btn">Start focus</button>
+            </div>
+            <div id="focus-desc-toggle-wrapper">
+              <a href="#" id="focus-desc-toggle" class="focus-desc-toggle">+ Add description</a>
+            </div>
+            <input type="text" id="focus-desc" placeholder="Add a short description (optional)..." autocomplete="off" class="focus-desc-input" hidden />
+          </form>
+        </div>
+        <div id="focus-active" hidden>
+          <div class="focus-active-head">
+            <div>
+              <div class="focus-label">Focusing on</div>
+              <div id="focus-active-title" class="focus-active-title">—</div>
+              <div id="focus-active-desc" class="focus-active-desc" hidden></div>
+            </div>
+            <div class="focus-elapsed mono" id="focus-elapsed">0s</div>
+            <button id="focus-stop" class="ghost-btn danger">Stop</button>
+          </div>
+          <div id="focus-active-apps" class="focus-apps"></div>
+        </div>
+      </section>
+
+      <!-- ── Day Overview (NEW) ── -->
+      <section class="panel day-panel" id="day-panel">
+        <div id="time-illustration" class="time-illustration"></div>
+
+        <!-- Top row: title + work day toggle -->
+        <div class="day-panel-top">
+          <div class="day-panel-title">
+            <h2>Your day</h2>
+            <span class="day-date" id="day-date"></span>
+          </div>
+          <label class="work-day-row">
+            <span class="work-day-label" id="work-day-label">Work day</span>
+            <button
+              id="work-day-toggle"
+              class="toggle"
+              role="switch"
+              aria-checked="false"
+              title="Toggle work day mode"
+            ><span class="toggle-thumb"></span></button>
+          </label>
+        </div>
+
+        <!-- Work controls (manual tracking) -->
+        <div class="work-controls" id="work-controls" style="display:none">
+          <button id="btn-start-work" class="primary-btn">Start work</button>
+          <button id="btn-lunch" class="ghost-btn" style="display:none">Take break</button>
+          <button id="btn-resume-work" class="primary-btn" style="display:none">Stop break</button>
+          <button id="btn-stop-work" class="ghost-btn danger" style="display:none">Stop work</button>
+        </div>
+
+        <!-- Live counters -->
+        <div class="day-counters">
+          <div class="day-counter">
+            <div class="counter-val" id="counter-day-remaining">—</div>
+            <div class="counter-lbl">Day remaining</div>
+          </div>
+          <div class="day-counter" id="counter-work-block" style="display:none">
+            <div class="counter-val" id="counter-work-remaining">—</div>
+            <div class="counter-lbl" id="counter-work-label">Work remaining</div>
+          </div>
+          <div class="day-counter">
+            <div class="counter-val" id="counter-focus-total">0m</div>
+            <div class="counter-lbl">Focus today</div>
+          </div>
+        </div>
+
+        <!-- Visual day bar -->
+        <div class="dbar-wrap">
+          <div class="dbar" id="day-bar"></div>
+          <div class="dbar-labels" id="day-bar-labels"></div>
+        </div>
+
+        <!-- Legend -->
+        <div class="dbar-legend" id="dbar-legend">
+          <span class="legend-item"><span class="legend-dot work"></span>Work</span>
+          <span class="legend-item"><span class="legend-dot focus"></span>Focus session</span>
+          <span class="legend-item"><span class="legend-dot now"></span>Now</span>
+        </div>
+
+        <!-- Settings (collapsible) -->
+        <details class="day-settings" id="day-settings">
+          <summary class="day-settings-summary">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41"/>
+            </svg>
+            Configure
+          </summary>
+          <div class="day-settings-grid">
+            <label class="setting-item">
+              <span class="setting-label">Work target (h)</span>
+              <input type="number" id="s-work-hours" min="1" max="16" step="0.5" />
+            </label>
+            <label class="setting-item">
+              <span class="setting-label">Sleep hours</span>
+              <input type="number" id="s-sleep-hours" min="4" max="12" step="0.5" />
+            </label>
+            <label class="setting-item">
+              <span class="setting-label">Sleep at</span>
+              <input type="time" id="s-sleep-time" />
+            </label>
+            <label class="setting-item">
+              <span class="setting-label">Min app time (s)</span>
+              <input type="number" id="s-min-usage" min="0" step="1" title="Hide windows open for less than this time" />
+            </label>
+            <label class="setting-item">
+              <span class="setting-label">Theme</span>
+              <select id="s-theme">
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+                <option value="oled">OLED Black</option>
+                <option value="midnight">Midnight</option>
+                <option value="latte">Latte</option>
+              </select>
+            </label>
+          </div>
+          <div id="work-times-edit" style="display:none; margin-top: 16px; border-top: 1px solid var(--border-2); padding-top: 12px;">
+             <div class="setting-label" style="margin-bottom: 8px;">Edit Today's Times</div>
+             <div class="day-settings-grid" id="work-times-grid">
+               <!-- Inputs injected here -->
+             </div>
+          </div>
+        </details>
+      </section>
+      </div>
+
+      <div class="dashboard-col-right">
+      <!-- ── Focus log ── -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Focus log</h2>
+          <button id="refresh-btn" class="ghost-btn" type="button">Refresh</button>
+        </div>
+        <div id="timeline" class="timeline">
+          <p class="empty">No focus sessions today. Start one above to begin logging.</p>
+        </div>
+      </section>
+
+      <!-- ── Templates ── -->
+      <template id="tpl-timeline-item">
+        <div class="timeline-item">
+          <div class="timeline-dot"></div>
+          <div class="timeline-body">
+            <div class="timeline-head">
+              <span class="timeline-time"></span>
+              <span class="timeline-duration"></span>
+              <button class="ghost-btn small-btn edit-session-btn" title="Edit Session">Edit</button>
+            </div>
+            <div class="timeline-title"></div>
+            <div class="timeline-rating" hidden></div>
+            <div class="timeline-desc" hidden></div>
+            <div class="timeline-apps"></div>
+          </div>
+        </div>
+      </template>
+
+      </div>
+      </div>
+      </div>
+
+      <!-- ── App Usage Tab ── -->
+      <div class="tab-content" id="tab-apps">
+      <div class="apps-grid">
+      <div class="dashboard-col-left">
+        <!-- ── Pie Chart ── -->
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Usage Chart</h2>
+          </div>
+          <div class="chart-container" style="position: relative; height: 280px; width: 100%;">
+            <canvas id="usage-chart"></canvas>
+          </div>
+        </section>
+
+        <!-- ── Daily limits ── -->
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Daily limits</h2>
+          </div>
+          <form id="limit-form" class="limit-form">
+            <input
+              id="limit-app"
+              type="text"
+              placeholder="App or site  (e.g. YouTube (Chrome))"
+              autocomplete="off"
+              required
+            />
+            <input
+              id="limit-minutes"
+              type="number"
+              min="1"
+              step="1"
+              placeholder="Min / day"
+              required
+            />
+            <button type="submit" class="primary-btn">Add</button>
+          </form>
+          <div id="limits-list" class="limits-list">
+            <p class="empty">No limits set.</p>
+          </div>
+        </section>
+      </div>
+      <div class="dashboard-col-right">
+      <!-- ── Window time today ── -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Window time today</h2>
+        </div>
+        <div id="focus-health-banner" hidden></div>
+        <div id="usage-list" class="usage-list">
+          <p class="empty">No activity recorded yet.</p>
+        </div>
+      </section>
+      </div>
+      </div>
+      </div>
+      <!-- ── Weekly Tab ── -->
+      <div class="tab-content" id="tab-weekly">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Weekly Overview</h2>
+          </div>
+          <div class="calendar-layout" id="weekly-chart">
+            <!-- Calendar grid and events injected by JS -->
+          </div>
+        </section>
+      </div>
+
+      <!-- ── Monthly Tab ── -->
+      <div class="tab-content" id="tab-monthly">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Activity Heatmap (Last 180 Days)</h2>
+          </div>
+          <div class="heatmap-container" id="heatmap-chart">
+            <!-- Heatmap injected by JS -->
+          </div>
+        </section>
+        
+        <section class="panel" style="margin-top: 16px;">
+          <div class="panel-header">
+            <h2>Focus Trend (Last 180 Days)</h2>
+          </div>
+          <div class="line-chart-container" id="line-chart">
+            <!-- Line chart injected by JS -->
+          </div>
+        </section>
+      </div>
+
+    </main>
+
+    <!-- ── Edit Session Modal ── -->
+    <div id="edit-modal-overlay" class="modal-overlay" hidden>
+      <div class="modal-content">
+        <h2>Edit Focus Log</h2>
+        <form id="edit-session-form">
+          <input type="hidden" id="edit-session-id" />
+          <div class="form-group">
+            <label for="edit-session-title">Title</label>
+            <input type="text" id="edit-session-title" required autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label>Label</label>
+            <div class="segmented-control" id="edit-session-label-toggle">
+              <button type="button" class="segment" data-value="Work">Work</button>
+              <button type="button" class="segment" data-value="Personal">Personal</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="edit-session-desc">Description (Optional)</label>
+            <input type="text" id="edit-session-desc" autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label>Rating</label>
+            <div class="star-rating emoji-rating" id="edit-session-rating">
+              <span class="star emoji" data-value="1" title="Terrible">😫</span>
+              <span class="star emoji" data-value="2" title="Bad">😕</span>
+              <span class="star emoji" data-value="3" title="Okay">😐</span>
+              <span class="star emoji" data-value="4" title="Good">🙂</span>
+              <span class="star emoji" data-value="5" title="Great">🤩</span>
+            </div>
+            <input type="hidden" id="edit-session-rating-val" />
+          </div>
+          <div class="modal-actions">
+            <button type="button" id="edit-session-cancel" class="ghost-btn">Cancel</button>
+            <button type="submit" class="primary-btn">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Post-Session Reflection Modal -->
+    <div id="reflection-modal-overlay" class="modal-overlay" hidden>
+      <div class="modal-content">
+        <h2>Session Complete! 🎉</h2>
+        <p>Take a moment to reflect on your focus block.</p>
+        <form id="reflection-form">
+          <input type="hidden" id="reflection-session-id" />
+          <div class="form-group">
+            <label>How productive was this session?</label>
+            <div class="star-rating emoji-rating" id="reflection-rating">
+              <span class="star emoji" data-value="1" title="Terrible">😫</span>
+              <span class="star emoji" data-value="2" title="Bad">😕</span>
+              <span class="star emoji" data-value="3" title="Okay">😐</span>
+              <span class="star emoji" data-value="4" title="Good">🙂</span>
+              <span class="star emoji" data-value="5" title="Great">🤩</span>
+            </div>
+            <input type="hidden" id="reflection-rating-val" />
+          </div>
+          <div class="form-group">
+            <label for="reflection-note">What did you accomplish?</label>
+            <textarea id="reflection-note" rows="3" placeholder="e.g. Finished the landing page design..."></textarea>
+          </div>
+          <div class="modal-actions">
+            <button type="button" id="reflection-skip" class="ghost-btn">Skip</button>
+            <button type="submit" class="primary-btn">Save Reflection</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>
