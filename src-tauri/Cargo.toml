@@ -30,4 +30,11 @@ parking_lot = "0.12"
 anyhow = "1"
 thiserror = "1"
 tauri-plugin-notification = "2.3.3"
+tauri-plugin-autostart = "2"
 
+
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+tiny_http = "0.12"
+url = "2.5"
+
+opener = "0.7"

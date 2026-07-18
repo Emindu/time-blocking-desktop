@@ -68,6 +68,7 @@ pub struct Tracker {
     storage: Arc<Storage>,
     current: Arc<RwLock<CurrentApp>>,
     app_handle: AppHandle,
+    prev_key: Arc<parking_lot::Mutex<String>>,
 }
 
 impl Tracker {
@@ -76,6 +77,7 @@ impl Tracker {
             storage,
             current: Arc::new(RwLock::new(CurrentApp::default())),
             app_handle,
+            prev_key: Arc::new(parking_lot::Mutex::new(String::new())),
         }
     }
 
@@ -135,6 +137,22 @@ impl Tracker {
             {
                 eprintln!("[tracker] failed to record session usage: {e}");
             }
+        }
+
+        // Detect context switch and emit focus-switch event.
+        {
+            let mut prev = self.prev_key.lock();
+            if *prev != tracking_key && !prev.is_empty() {
+                let from = prev.clone();
+                let _ = self.app_handle.emit(
+                    "focus-switch",
+                    serde_json::json!({
+                        "from": from,
+                        "to":   tracking_key,
+                    }),
+                );
+            }
+            *prev = tracking_key.clone();
         }
 
         // Emit tick event so the UI can refresh live.

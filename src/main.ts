@@ -1,7 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
+import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import Chart from "chart.js/auto";
+import { marked } from "marked";
+import { Editor as TiptapEditor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import Placeholder from "@tiptap/extension-placeholder";
+import { Markdown } from "tiptap-markdown";
+
+// Sync mode so we can inline results into template strings.
+marked.setOptions({ gfm: true, breaks: true, async: false });
+
+// Notes are user-authored, stored locally in the app's own SQLite; marked's
+// default output escapes text nodes. HTML embedded in a note will pass through
+// — acceptable trade-off for a single-user desktop journal.
+function renderMarkdown(text: string): string {
+  try {
+    return marked.parse(text) as string;
+  } catch {
+    return escapeHtml(text);
+  }
+}
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -29,6 +49,7 @@ interface SessionRow {
   day: string;
   label: string | null;
   description: string | null;
+  notes?: string | null;
   rating?: number | null;
 }
 
@@ -46,7 +67,9 @@ interface SessionWithBreakdown {
   apps: SessionAppRow[];
   label: string | null;
   description: string | null;
+  notes?: string | null;
   rating?: number | null;
+  hyperfocus?: boolean;
 }
 
 interface DaySettings {
@@ -62,12 +85,29 @@ interface DailyStat {
   day: string;
   window_seconds: number;
   focus_seconds: number;
-  sessions: { title: string, started_at: number, duration_seconds: number }[];
+  sessions: { title: string, started_at: number, duration_seconds: number, label: string | null }[];
 }
 
 interface HeatmapStat {
   day: string;
   focus_seconds: number;
+}
+
+interface DailyGoal {
+  id: number;
+  day: string;
+  text: string;
+  done: boolean;
+  position: number;
+  created_at: number;
+}
+
+interface GCalEvent {
+  id: string;
+  summary: string;
+  html_link: string | null;
+  start_time: number;
+  end_time: number;
 }
 
 // ── Settings ─────────────────────────────────────────────────
@@ -148,6 +188,59 @@ function saveWorkState(s: WorkState): void {
 }
 
 let workState = loadWorkState();
+
+interface PausedFocusSession {
+  baseTitle: string;
+  currentSequence: number;
+  label: string | null;
+  description: string | null;
+  hyperfocus: boolean;
+}
+
+const PAUSED_SESSION_KEY = "tg-paused-session";
+
+function loadPausedSession(): PausedFocusSession | null {
+  try {
+    const raw = localStorage.getItem(PAUSED_SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePausedSession(s: PausedFocusSession | null): void {
+  if (s) {
+    localStorage.setItem(PAUSED_SESSION_KEY, JSON.stringify(s));
+  } else {
+    localStorage.removeItem(PAUSED_SESSION_KEY);
+  }
+}
+
+let pausedFocusSession = loadPausedSession();
+
+// ── Day navigation state ──────────────────────────────────────
+// Which day the dashboard tab is currently showing (YYYY-MM-DD).
+// Defaults to today; the prev/next/today buttons on the "Your day"
+// panel mutate it and trigger a refreshAll().
+function currentTodayISO(): string {
+  const d = new Date();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  return `${d.getFullYear()}-${m < 10 ? "0" + m : m}-${day < 10 ? "0" + day : day}`;
+}
+let viewedDay: string = currentTodayISO();
+function isViewingToday(): boolean { return viewedDay === currentTodayISO(); }
+
+function shiftViewedDay(days: number): void {
+  const [y, m, d] = viewedDay.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() + days);
+  const mm = dt.getMonth() + 1;
+  const dd = dt.getDate();
+  viewedDay = `${dt.getFullYear()}-${mm < 10 ? "0" + mm : mm}-${dd < 10 ? "0" + dd : dd}`;
+  const todayIso = currentTodayISO();
+  if (viewedDay > todayIso) viewedDay = todayIso;
+}
 
 // ─── Chart rendering ──────────────────────────────────────────
 
@@ -258,6 +351,104 @@ function showToast(msg: string, kind: "info" | "error" = "info") {
   toast.className = `toast toast-${kind}`;
   toast.hidden = false;
   window.setTimeout(() => { toast.hidden = true; }, 3000);
+}
+
+// ── Hyper Focus Learning Mode ─────────────────────────────────
+
+const HF_SWITCH_THRESHOLD  = 5;   // switches
+const HF_WINDOW_SECS       = 60;  // rolling time window
+const HF_COOLDOWN_SECS     = 30;  // min seconds between warnings
+
+let hyperFocusActive = localStorage.getItem("hyperFocusActive") === "true";
+let hfSwitchLog: number[] = [];   // unix timestamps of recent switches
+let hfLastWarnTime = 0;
+let hfWarnCount = 0;              // total warnings this session
+
+function setHyperFocus(active: boolean) {
+  hyperFocusActive = active;
+  localStorage.setItem("hyperFocusActive", String(active));
+  const btn = document.getElementById("hyperfocus-toggle") as HTMLButtonElement | null;
+  btn?.setAttribute("aria-checked", String(active));
+  if (!active) {
+    hfSwitchLog = [];
+  }
+  
+  const liveNotesContainer = document.getElementById("live-notes-container");
+  if (liveNotesContainer) {
+    const isSessionActive = cachedSessions.some((s) => s.ended_at === null);
+    liveNotesContainer.hidden = !(active && isSessionActive);
+    if (active && isSessionActive) ensureLiveNotesEditor();
+  }
+  // If a session is currently running, persist the flag on it so we can
+  // enforce mandatory-note behaviour at stop-time and badge it later.
+  const activeSession = cachedSessions.find((s) => s.ended_at === null);
+  if (activeSession) {
+    invoke("set_session_hyperfocus", { id: activeSession.id, active }).catch(() => {});
+    activeSession.hyperfocus = active;
+  }
+}
+
+function showHyperFocusWarning(switchCount: number, toApp: string) {
+  hfWarnCount++;
+  const overlay = document.getElementById("hyperfocus-overlay");
+  const stats   = document.getElementById("hyperfocus-stats");
+  if (overlay) {
+    if (stats) {
+      stats.textContent =
+        `${switchCount} switches in 60 s → now on: ${toApp}  ·  Warning #${hfWarnCount} this session`;
+    }
+    overlay.hidden = false;
+    // pulse animation: remove and re-add class to restart it
+    overlay.classList.remove("hf-shake");
+    void (overlay as HTMLElement).offsetWidth; // reflow
+    overlay.classList.add("hf-shake");
+  }
+}
+
+function dismissHyperFocusOverlay() {
+  const overlay = document.getElementById("hyperfocus-overlay");
+  if (overlay) overlay.hidden = true;
+  hfSwitchLog = []; // give them a clean slate after acknowledging
+}
+
+async function handleFocusSwitch(_from: string, to: string) {
+  if (!hyperFocusActive) return;
+
+  // Only monitor during an active focus session
+  const isSessionActive = cachedSessions.some((s) => s.ended_at === null);
+  if (!isSessionActive) return;
+
+  const now = Math.floor(Date.now() / 1000);
+  hfSwitchLog.push(now);
+  // Trim to rolling window
+  hfSwitchLog = hfSwitchLog.filter((t) => now - t <= HF_WINDOW_SECS);
+
+  if (hfSwitchLog.length >= HF_SWITCH_THRESHOLD &&
+      now - hfLastWarnTime >= HF_COOLDOWN_SECS) {
+    hfLastWarnTime = now;
+    const count = hfSwitchLog.length;
+    hfSwitchLog = []; // reset after warning
+
+    // In-app overlay (visible when window is open or when brought to front)
+    showHyperFocusWarning(count, to);
+
+    // OS notification (fires even when minimized)
+    let permissionGranted = await isPermissionGranted();
+    if (!permissionGranted) {
+      const permission = await requestPermission();
+      permissionGranted = permission === "granted";
+    }
+    if (permissionGranted) {
+      sendNotification({
+        title: "⚠️ STOP SWITCHING — FOCUS!",
+        body: `You switched ${count} times in 60 s. Get back to what matters!`,
+      });
+    }
+
+    // Yank Time Guardian in front of whatever they're doing so the overlay
+    // is unignorable — even if the window was minimized to the tray.
+    try { await invoke("focus_main_window"); } catch { /* window may not exist yet */ }
+  }
 }
 
 // ── Time utilities ────────────────────────────────────────────
@@ -411,7 +602,10 @@ function renderUsage(rows: UsageRow[]) {
     .map((g) => {
       const barPctVal = Math.min(100, (g.seconds / maxSeconds) * 100);
       
-      if (!g.isGroup || g.children.length === 0) {
+      if (g.isGroup && g.children.length === 0) {
+          return ""; // group with all children filtered out; g.data is undefined so skip
+      }
+      if (!g.isGroup) {
           const r = g.data as UsageRow;
           const overLimit = r.limit_seconds != null && r.seconds >= r.limit_seconds;
           const nearLimit = !overLimit && r.limit_seconds != null && r.seconds / r.limit_seconds >= 0.75;
@@ -510,7 +704,8 @@ function renderCurrentApp(cur: CurrentApp) {
   el.textContent = `${cur.app}${suffix}`;
 }
 
-// ── Focus session rendering ───────────────────────────────────
+
+// ── Focus Session Rendering ──────────────────────────────────────────────────────────────────────
 
 function renderFocusPanel(active: SessionRow | null, activeBreakdown: SessionAppRow[]) {
   const idleEl = document.getElementById("focus-idle");
@@ -519,18 +714,66 @@ function renderFocusPanel(active: SessionRow | null, activeBreakdown: SessionApp
   const descEl = document.getElementById("focus-active-desc");
   const appsEl = document.getElementById("focus-active-apps");
 
-  const focusPanel = document.querySelector(".focus-panel");
-
   if (!active) {
+    if (pausedFocusSession) {
+      if (idleEl) idleEl.hidden = true;
+      if (activeEl) activeEl.hidden = false;
+      document.body.classList.add("is-focusing");
+      
+      let titleHtml = escapeHtml(pausedFocusSession.baseTitle + "_" + pausedFocusSession.currentSequence + " (Paused)");
+      if (pausedFocusSession.label) {
+          const cls = pausedFocusSession.label.toLowerCase() === "personal" ? "personal" : "work";
+          titleHtml += ` <span class="session-label-badge ${cls}">${escapeHtml(pausedFocusSession.label)}</span>`;
+      }
+      if (titleEl) titleEl.innerHTML = titleHtml;
+      
+      if (descEl) {
+        if (pausedFocusSession.description) {
+            descEl.textContent = pausedFocusSession.description;
+            descEl.hidden = false;
+        } else {
+            descEl.hidden = true;
+        }
+      }
+      
+      const liveNotesContainer = document.getElementById("live-notes-container");
+      if (liveNotesContainer) liveNotesContainer.hidden = true;
+      if (appsEl) appsEl.innerHTML = "";
+      
+      const elapsedEl = document.getElementById("focus-elapsed");
+      if (elapsedEl) elapsedEl.textContent = "PAUSED";
+      
+      const pauseBtn = document.getElementById("focus-pause");
+      const resumeBtn = document.getElementById("focus-resume");
+      if (pauseBtn) pauseBtn.hidden = true;
+      if (resumeBtn) resumeBtn.hidden = false;
+      
+      return;
+    }
+
     if (idleEl) idleEl.hidden = false;
     if (activeEl) activeEl.hidden = true;
     document.body.classList.remove("is-focusing");
+    // Reset hyper-focus switch counter when session ends
+    hfSwitchLog = [];
+    hfLastWarnTime = 0;
+    hfWarnCount = 0;
+    dismissHyperFocusOverlay();
     return;
   }
 
   if (idleEl) idleEl.hidden = true;
   if (activeEl) activeEl.hidden = false;
   document.body.classList.add("is-focusing");
+
+  const pauseBtn = document.getElementById("focus-pause");
+  const resumeBtn = document.getElementById("focus-resume");
+  if (pauseBtn) pauseBtn.hidden = false;
+  if (resumeBtn) resumeBtn.hidden = true;
+
+  // Sync hyper-focus toggle state
+  const hfBtn = document.getElementById("hyperfocus-toggle") as HTMLButtonElement | null;
+  if (hfBtn) hfBtn.setAttribute("aria-checked", String(hyperFocusActive));
 
   let titleHtml = escapeHtml(active.title);
   if (active.label) {
@@ -548,6 +791,20 @@ function renderFocusPanel(active: SessionRow | null, activeBreakdown: SessionApp
     }
   }
 
+  const liveNotesContainer = document.getElementById("live-notes-container");
+  if (liveNotesContainer) {
+    liveNotesContainer.hidden = !hyperFocusActive;
+    if (hyperFocusActive) {
+      const editor = ensureLiveNotesEditor();
+      if (editor && active.id !== currentLiveNoteSessionId) {
+        currentLiveNoteSessionId = active.id;
+        currentLiveNotes = active.notes || "";
+        if (currentLiveNotes) editor.commands.setContent(currentLiveNotes);
+        else editor.commands.clearContent();
+      }
+    }
+  }
+
   updateFocusElapsed();
   renderFocusApps(activeBreakdown, appsEl);
 }
@@ -555,7 +812,9 @@ function renderFocusPanel(active: SessionRow | null, activeBreakdown: SessionApp
 function updateFocusElapsed() {
   const el = document.getElementById("focus-elapsed");
   if (!el) return;
-  const active = cachedSessions.find((s) => s.ended_at === null);
+  const active = cachedActiveSession
+    ?? cachedSessions.find((s) => s.ended_at === null)
+    ?? null;
   if (!active) return;
   const now = Math.floor(Date.now() / 1000);
   el.textContent = formatDuration(now - active.started_at);
@@ -622,7 +881,9 @@ function renderTimeline(sessions: SessionWithBreakdown[]) {
   const container = document.getElementById("timeline");
   if (!container) return;
   if (sessions.length === 0) {
-    container.innerHTML = '<p class="empty">No focus sessions today. Start one above to begin logging.</p>';
+    container.innerHTML = isViewingToday()
+      ? '<p class="empty">No focus sessions today. Start one above to begin logging.</p>'
+      : '<p class="empty">No focus sessions on this day.</p>';
     return;
   }
   container.innerHTML = sessions
@@ -686,6 +947,9 @@ function renderTimeline(sessions: SessionWithBreakdown[]) {
           const cls = s.label.toLowerCase() === "personal" ? "personal" : "work";
           titleHtml += ` <span class="session-label-badge ${cls}">${escapeHtml(s.label)}</span>`;
       }
+      if (s.hyperfocus) {
+          titleHtml += ` <span class="hf-badge-inline">⚡ Hyper Focus</span>`;
+      }
       
       const descHtml = s.description ? `<div class="timeline-desc">${escapeHtml(s.description)}</div>` : "";
       const emojiMap = ["", "😫 Terrible", "😕 Bad", "😐 Okay", "🙂 Good", "🤩 Great"];
@@ -725,6 +989,7 @@ function renderTimeline(sessions: SessionWithBreakdown[]) {
 // ── Day Overview ──────────────────────────────────────────────
 
 let cachedSessions: SessionWithBreakdown[] = [];
+let cachedActiveSession: SessionRow | null = null;
 
 function renderDayOverview(sessions: SessionWithBreakdown[]) {
   cachedSessions = sessions;
@@ -857,12 +1122,15 @@ function renderWorkTimesEdit() {
 }
 
 function applyWorkDayUI() {
-  // Date label
+  // Date label — reflects the currently viewed day, not "today".
   const dateEl = document.getElementById("day-date");
   if (dateEl) {
-    dateEl.textContent = new Date().toLocaleDateString([], {
+    const [y, m, d] = viewedDay.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    const pretty = dt.toLocaleDateString([], {
       weekday: "long", month: "short", day: "numeric",
     });
+    dateEl.textContent = isViewingToday() ? pretty : `${pretty} · viewing`;
   }
   // Toggle button state
   const toggle = document.getElementById("work-day-toggle");
@@ -892,8 +1160,8 @@ function renderDayBar(sessions: SessionWithBreakdown[]) {
   const wakingMins = getTotalWakingMins(settings);
   let html = "";
 
-  // Work band
-  if (settings.isWorkDay && workState.workStartTimestamp) {
+  // Work band (only meaningful for today — workState is not stored per past day)
+  if (isViewingToday() && settings.isWorkDay && workState.workStartTimestamp) {
     const wStartD = new Date(workState.workStartTimestamp * 1000);
     const wStartMins = wStartD.getHours() * 60 + wStartD.getMinutes();
     
@@ -946,12 +1214,14 @@ function renderDayBar(sessions: SessionWithBreakdown[]) {
     ></div>`;
   });
 
-  // Current time indicator
-  const now    = new Date();
-  const nowMins = now.getHours() * 60 + now.getMinutes();
-  const nowP   = barPct(nowMins, wakeMins, wakingMins);
-  if (nowP >= 0 && nowP <= 100) {
-    html += `<div class="dbar-now" style="left:${nowP}%"></div>`;
+  // Current time indicator (only when viewing today)
+  if (isViewingToday()) {
+    const now    = new Date();
+    const nowMins = now.getHours() * 60 + now.getMinutes();
+    const nowP   = barPct(nowMins, wakeMins, wakingMins);
+    if (nowP >= 0 && nowP <= 100) {
+      html += `<div class="dbar-now" style="left:${nowP}%"></div>`;
+    }
   }
 
   bar.innerHTML = html;
@@ -1001,8 +1271,12 @@ function updateDayCounters(sessions: SessionWithBreakdown[]) {
   // ── Day remaining ──────────────────────────────────────────
   const dayRemEl = document.getElementById("counter-day-remaining");
   if (dayRemEl) {
-    const remMins = sleepMins > nowMins ? sleepMins - nowMins : 0;
-    dayRemEl.textContent = remMins > 0 ? formatDuration(remMins * 60) : "Sleep time";
+    if (!isViewingToday()) {
+      dayRemEl.textContent = "—";
+    } else {
+      const remMins = sleepMins > nowMins ? sleepMins - nowMins : 0;
+      dayRemEl.textContent = remMins > 0 ? formatDuration(remMins * 60) : "Sleep time";
+    }
   }
 
   // ── Work remaining ─────────────────────────────────────────
@@ -1078,52 +1352,99 @@ function updateTimeEmoji() {
 
 async function refreshAll() {
   try {
-    const [usage, limits, current, sessions, active, weeklyStats, heatmapStats] = await Promise.all([
-      invoke<UsageRow[]>("get_today_usage"),
+    const day = viewedDay;
+    const isToday = isViewingToday();
+
+    const usageP    = isToday
+      ? invoke<UsageRow[]>("get_today_usage")
+      : invoke<UsageRow[]>("get_usage_for_day", { day });
+    const sessionsP = isToday
+      ? invoke<SessionWithBreakdown[]>("get_today_sessions")
+      : invoke<SessionWithBreakdown[]>("get_sessions_for_day", { day });
+    const activeP   = isToday
+      ? invoke<SessionRow | null>("get_active_session")
+      : Promise.resolve<SessionRow | null>(null);
+
+    const [usage, limits, current, sessions, active, weeklyStats, heatmapStats, gcalEvents, gcalWeeklyEvents] = await Promise.all([
+      usageP,
       invoke<LimitRow[]>("get_limits"),
       invoke<CurrentApp>("get_current_app"),
-      invoke<SessionWithBreakdown[]>("get_today_sessions"),
-      invoke<SessionRow | null>("get_active_session"),
+      sessionsP,
+      activeP,
       invoke<DailyStat[]>("get_weekly_stats"),
       invoke<HeatmapStat[]>("get_heatmap_stats").catch(() => []),
+      invoke<GCalEvent[]>("get_google_calendar_events").catch(() => []),
+      invoke<GCalEvent[]>("get_google_calendar_weekly_events").catch(() => []),
     ]);
+
+    // Toggle the "viewing past day" body class + update nav buttons.
+    document.body.classList.toggle("viewing-past", !isToday);
+    updateDayNavUI();
+
     renderUsage(usage);
     renderLimits(limits);
     renderCurrentApp(current);
-    renderTimeline(sessions);
     renderDayOverview(sessions);
-    renderWeeklyView(weeklyStats);
+    renderDailyNotes(sessions);
+    refreshDailyGoals();
+    renderWeeklyView(weeklyStats, gcalWeeklyEvents);
     renderHeatmap(heatmapStats);
     renderLineChart(heatmapStats);
 
-    const activeBreakdown = active
-      ? sessions.find((s) => s.id === active.id)?.apps ?? []
-      : [];
-    renderFocusPanel(active, activeBreakdown);
+    // Real-time focus panel only reflects today. When viewing a past day the
+    // panel keeps working normally so the user can still start / stop focus.
+    const currentActive = isToday
+      ? active
+      : await invoke<SessionRow | null>("get_active_session").catch(() => null);
+    let activeBreakdown: SessionAppRow[] = [];
+    if (currentActive) {
+      if (isToday) {
+        activeBreakdown = sessions.find((s) => s.id === currentActive.id)?.apps ?? [];
+      } else {
+        const todaySessions = await invoke<SessionWithBreakdown[]>("get_today_sessions").catch(() => [] as SessionWithBreakdown[]);
+        activeBreakdown = todaySessions.find((s) => s.id === currentActive.id)?.apps ?? [];
+      }
+    }
+    cachedActiveSession = currentActive;
+    renderFocusPanel(currentActive, activeBreakdown);
 
-    // ── Focus Health Banner ───────────────────────────────────
+    // GCal events: for today use "today's" endpoint, otherwise filter the
+    // weekly cache so days in the current week still get events.
+    const gcalForView = isToday
+      ? gcalEvents
+      : gcalWeeklyEvents.filter((e) => sameDayIso(e.start_time, day));
+    renderDailyTimeline(sessions, gcalForView);
+    renderTimeline(sessions);
+
+    updateDayCounters(sessions);
+
+    // ── Focus Health Banner (only today) ──────────────────────
     const banner = document.getElementById("focus-health-banner");
     if (banner) {
-      let todayWindowSecs = usage.reduce((sum, u) => sum + u.seconds, 0);
-      let todayFocusSecs = sessions.reduce((sum, s) => sum + s.duration_seconds, 0);
-      
-      // Also add any active session's running duration
-      if (active) {
-         const now = Math.floor(Date.now() / 1000);
-         todayFocusSecs += (now - active.started_at);
-      }
-      
-      banner.hidden = false;
-      banner.className = "focus-health-banner";
-      
-      if (todayWindowSecs >= 3600 && todayFocusSecs < todayWindowSecs * 0.4) {
-        banner.classList.add("alert");
-        banner.innerHTML = `🚨 High Distraction: You've been active for ${formatDuration(todayWindowSecs)} but only focused for ${formatDuration(todayFocusSecs)}! Get back to work!`;
-      } else if (todayFocusSecs > 0) {
-        banner.classList.add("success");
-        banner.innerHTML = `🔥 Great focus today!`;
-      } else {
+      if (!isToday) {
         banner.hidden = true;
+      } else {
+        let todayWindowSecs = usage.reduce((sum, u) => sum + u.seconds, 0);
+        let todayFocusSecs = sessions.reduce((sum, s) => sum + s.duration_seconds, 0);
+
+        // Also add any active session's running duration
+        if (active) {
+           const now = Math.floor(Date.now() / 1000);
+           todayFocusSecs += (now - active.started_at);
+        }
+
+        banner.hidden = false;
+        banner.className = "focus-health-banner";
+
+        if (todayWindowSecs >= 3600 && todayFocusSecs < todayWindowSecs * 0.4) {
+          banner.classList.add("alert");
+          banner.innerHTML = `🚨 High Distraction: You've been active for ${formatDuration(todayWindowSecs)} but only focused for ${formatDuration(todayFocusSecs)}! Get back to work!`;
+        } else if (todayFocusSecs > 0) {
+          banner.classList.add("success");
+          banner.innerHTML = `🔥 Great focus today!`;
+        } else {
+          banner.hidden = true;
+        }
       }
     }
 
@@ -1132,10 +1453,211 @@ async function refreshAll() {
   }
 }
 
-// ── Weekly View ───────────────────────────────────────────────
-let isCalendarScrollInitialized = false;
+function sameDayIso(unixSec: number, iso: string): boolean {
+  const d = new Date(unixSec * 1000);
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  const cand = `${d.getFullYear()}-${m < 10 ? "0" + m : m}-${day < 10 ? "0" + day : day}`;
+  return cand === iso;
+}
 
-function renderWeeklyView(stats: DailyStat[]) {
+function updateDayNavUI(): void {
+  const nextBtn = document.getElementById("day-next") as HTMLButtonElement | null;
+  const todayBtn = document.getElementById("day-today") as HTMLButtonElement | null;
+  const isToday = isViewingToday();
+  if (nextBtn) nextBtn.disabled = isToday;
+  if (todayBtn) todayBtn.hidden = isToday;
+
+  const notesHeading = document.querySelector<HTMLElement>(".daily-notes-panel .panel-header h2");
+  if (notesHeading) notesHeading.textContent = isToday ? "Today's notes" : "Notes";
+
+  const timelineEmpty = document.querySelector<HTMLElement>("#timeline .empty");
+  if (timelineEmpty && !isToday) {
+    timelineEmpty.textContent = "No focus sessions on this day.";
+  }
+}
+// ── Daily Timeline ──
+
+function renderDailyTimeline(sessions: SessionWithBreakdown[], gcalEvents: GCalEvent[] = []) {
+  const container = document.getElementById("daily-timeline");
+  if (!container) return;
+
+  const hours = Array.from({ length: 23 }, (_, i) => i + 1);
+  const timeLabelsHtml = hours.map(h => {
+    const ampm = h >= 12 ? 'PM' : 'AM';
+    const hour12 = h > 12 ? h - 12 : h;
+    const topPct = (h / 24) * 100;
+    return `<div class="calendar-time-label" style="top: ${topPct}%">${hour12} ${ampm}</div>`;
+  }).join("");
+
+  const gridLinesHtml = hours.map(h => {
+    const topPct = (h / 24) * 100;
+    return `<div class="calendar-grid-line" style="top: ${topPct}%"></div>`;
+  }).join("");
+
+  let eventsHtml = '';
+  
+  const formatTime = (dt: Date) => {
+    let h = dt.getHours();
+    const m = dt.getMinutes();
+    const ampm = h >= 12 ? 'pm' : 'am';
+    h = h % 12 || 12;
+    const min = m < 10 ? '0' + m : m;
+    return `${h}:${min}${ampm}`;
+  };
+
+  // 1. Focus Sessions
+  if (sessions && sessions.length > 0) {
+    eventsHtml += sessions.map(sess => {
+      const d = new Date(sess.started_at * 1000);
+      const startHour = d.getHours() + d.getMinutes() / 60;
+      
+      let durationSecs = sess.duration_seconds;
+      if (sess.ended_at === null) {
+         const now = Math.floor(Date.now() / 1000);
+         durationSecs = now - sess.started_at;
+      }
+      
+      const durationHours = durationSecs / 3600;
+      const topPct = (startHour / 24) * 100;
+      const heightPct = (durationHours / 24) * 100;
+      
+      const endD = new Date((sess.started_at + durationSecs) * 1000);
+      const timeRange = `${formatTime(d)} - ${formatTime(endD)}`;
+      
+      const labelClass = sess.label === "Personal" ? "personal" : "work";
+      return `
+        <div class="calendar-event ${labelClass}" style="top: ${topPct}%; height: ${heightPct}%;" title="${escapeHtml(sess.title)}&#10;${timeRange}" onclick="openSessionEditModal('${sess.id}')">
+          <div class="calendar-event-title">${escapeHtml(sess.title)}</div>
+          <div class="calendar-event-time">${timeRange}</div>
+        </div>
+      `;
+    }).join("");
+  }
+  
+  // 2. Google Calendar Events (filter to the viewed day, not "today").
+  const [vy, vm, vd] = viewedDay.split("-").map(Number);
+  const todaysGCalEvents = gcalEvents.filter(e => {
+      const d = new Date(e.start_time * 1000);
+      return d.getFullYear() === vy && d.getMonth() === (vm - 1) && d.getDate() === vd;
+  });
+
+  if (todaysGCalEvents.length > 0) {
+    eventsHtml += todaysGCalEvents.map(e => {
+      const d = new Date(e.start_time * 1000);
+      const startHour = d.getHours() + d.getMinutes() / 60;
+      const durationHours = Math.max(15*60, e.end_time - e.start_time) / 3600; 
+      
+      const topPct = (startHour / 24) * 100;
+      const heightPct = (durationHours / 24) * 100;
+      
+      const endD = new Date(e.end_time * 1000);
+      const timeRange = `${formatTime(d)} - ${formatTime(endD)}`;
+      
+      return `
+        <div class="calendar-event gcal" style="top: ${topPct}%; height: ${heightPct}%;" title="Google Calendar: ${escapeHtml(e.summary)}&#10;${timeRange}">
+          <div class="calendar-event-title" style="display: flex; align-items: center; gap: 4px;">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(e.summary)}</span>
+          </div>
+          <div class="calendar-event-time">${timeRange}</div>
+        </div>
+      `;
+    }).join("");
+  }
+  
+  // 3. Now Indicator (only when viewing today)
+  const now = new Date();
+  const nowHour = now.getHours() + now.getMinutes() / 60;
+  const nowTopPct = (nowHour / 24) * 100;
+  const nowIndicatorHtml = isViewingToday()
+    ? `<div class="now-indicator" id="now-indicator" style="top: ${nowTopPct}%"></div>`
+    : "";
+
+  const existingBody = container.querySelector('.calendar-body');
+  const scrollTop = existingBody ? existingBody.scrollTop : 0;
+
+  container.innerHTML = `
+    <div class="calendar-body">
+      <div class="calendar-time-labels">${timeLabelsHtml}</div>
+      <div class="calendar-grid">
+        <div class="calendar-grid-lines">${gridLinesHtml}</div>
+        <div class="calendar-day-col">
+          ${eventsHtml}
+          ${nowIndicatorHtml}
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (existingBody) {
+    const newBody = container.querySelector('.calendar-body');
+    if (newBody) newBody.scrollTop = scrollTop;
+  } else {
+    const newBody = container.querySelector('.calendar-body');
+    if (newBody) {
+        const scrollPx = (nowTopPct / 100) * newBody.scrollHeight - (newBody.clientHeight / 2);
+        newBody.scrollTop = Math.max(0, scrollPx);
+    }
+  }
+}
+
+function editSession(session: any) {
+    const editId = document.getElementById("edit-session-id") as HTMLInputElement | null;
+    const editTitle = document.getElementById("edit-session-title") as HTMLInputElement | null;
+    const editDesc = document.getElementById("edit-session-desc") as HTMLInputElement | null;
+    const editModalOverlay = document.getElementById("edit-modal-overlay");
+    const editLabelToggle = document.getElementById("edit-session-label-toggle");
+
+    if (editId) editId.value = session.id.toString();
+    if (editTitle) editTitle.value = session.title || "";
+    if (editDesc) editDesc.value = session.description || "";
+    
+    const editor = ensureEditSessionEditor();
+    if (editor) {
+      if (session.notes) {
+        editor.commands.setContent(session.notes);
+      } else {
+        editor.commands.clearContent();
+      }
+    }
+    
+    if (editLabelToggle) {
+      editLabelToggle.querySelectorAll(".segment").forEach(s => {
+        s.classList.remove("active");
+        if (s.getAttribute("data-value") === session.label) {
+          s.classList.add("active");
+        }
+      });
+    }
+    
+    const ratingInput = document.getElementById("edit-session-rating-val") as HTMLInputElement;
+    if (ratingInput) ratingInput.value = session.rating ? session.rating.toString() : "";
+    document.querySelectorAll("#edit-session-rating .star").forEach(s => {
+      s.classList.remove("active");
+      if (session.rating && parseInt(s.getAttribute("data-value") || "0") === session.rating) {
+         s.classList.add("active");
+      }
+    });
+    
+    if (editModalOverlay) editModalOverlay.hidden = false;
+}
+
+// window function to open edit modal from HTML string onclick
+(window as any).openSessionEditModal = (sessionId: string | number) => {
+    const id = Number(sessionId);
+    const sess = cachedSessions.find(s => s.id === id);
+    if (sess) {
+        editSession(sess);
+    } else {
+        console.warn("Session not found in cachedSessions:", id);
+    }
+};
+
+// ── Weekly View ───────────────────────────────────────────────
+
+
+function renderWeeklyView(stats: DailyStat[], gcalEvents: GCalEvent[] = []) {
   const container = document.getElementById("weekly-chart");
   if (!container) return;
 
@@ -1172,8 +1694,18 @@ function renderWeeklyView(stats: DailyStat[]) {
 
   const columnsHtml = stats.map(s => {
     let eventsHtml = '';
+    
+    const formatTime = (dt: Date) => {
+      let h = dt.getHours();
+      const m = dt.getMinutes();
+      const ampm = h >= 12 ? 'pm' : 'am';
+      h = h % 12 || 12;
+      const min = m < 10 ? '0' + m : m;
+      return `${h}:${min}${ampm}`;
+    };
+
     if (s.sessions && s.sessions.length > 0) {
-      eventsHtml = s.sessions.map(sess => {
+      eventsHtml += s.sessions.map(sess => {
         const d = new Date(sess.started_at * 1000);
         const startHour = d.getHours() + d.getMinutes() / 60;
         const durationHours = sess.duration_seconds / 3600;
@@ -1182,24 +1714,52 @@ function renderWeeklyView(stats: DailyStat[]) {
         const heightPct = (durationHours / 24) * 100;
         
         const endD = new Date((sess.started_at + sess.duration_seconds) * 1000);
-        const formatTime = (dt: Date) => {
-          let h = dt.getHours();
-          const m = dt.getMinutes();
-          const ampm = h >= 12 ? 'pm' : 'am';
-          h = h % 12 || 12;
-          const min = m < 10 ? '0' + m : m;
-          return `${h}:${min}${ampm}`;
-        };
         const timeRange = `${formatTime(d)} - ${formatTime(endD)}`;
         
+        const labelClass = sess.label === "Personal" ? "personal" : "work";
         return `
-          <div class="calendar-event" style="top: ${topPct}%; height: ${heightPct}%;" title="${escapeHtml(sess.title)}&#10;${timeRange}">
+          <div class="calendar-event ${labelClass}" style="top: ${topPct}%; height: ${heightPct}%;" title="${escapeHtml(sess.title)}&#10;${timeRange}">
             <div class="calendar-event-title">${escapeHtml(sess.title)}</div>
             <div class="calendar-event-time">${timeRange}</div>
           </div>
         `;
       }).join("");
     }
+    
+    // Google Calendar events
+    const dayDateObj = new Date(s.day);
+    const dayDate = dayDateObj.getDate();
+    const dayMonth = dayDateObj.getMonth();
+    
+    const todaysGCalEvents = gcalEvents.filter(e => {
+        const d = new Date(e.start_time * 1000);
+        return d.getDate() === dayDate && d.getMonth() === dayMonth;
+    });
+
+    if (todaysGCalEvents.length > 0) {
+      eventsHtml += todaysGCalEvents.map(e => {
+        const d = new Date(e.start_time * 1000);
+        const startHour = d.getHours() + d.getMinutes() / 60;
+        const durationHours = Math.max(15*60, e.end_time - e.start_time) / 3600; // minimum 15 mins height for visibility
+        
+        const topPct = (startHour / 24) * 100;
+        const heightPct = (durationHours / 24) * 100;
+        
+        const endD = new Date(e.end_time * 1000);
+        const timeRange = `${formatTime(d)} - ${formatTime(endD)}`;
+        
+        return `
+          <div class="calendar-event gcal" style="top: ${topPct}%; height: ${heightPct}%;" title="Google Calendar: ${escapeHtml(e.summary)}&#10;${timeRange}">
+            <div class="calendar-event-title" style="display: flex; align-items: center; gap: 4px;">
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(e.summary)}</span>
+            </div>
+            <div class="calendar-event-time">${timeRange}</div>
+          </div>
+        `;
+      }).join("");
+    }
+    
     return `<div class="calendar-day-col">${eventsHtml}</div>`;
   }).join("");
 
@@ -1220,15 +1780,10 @@ function renderWeeklyView(stats: DailyStat[]) {
     </div>
   `;
 
+  // Restore scroll position (set on first view via tab-click handler)
   const newBody = container.querySelector('.calendar-body');
-  if (newBody) {
-    if (!isCalendarScrollInitialized) {
-      // 48px per hour, 9 AM = 9 hours
-      newBody.scrollTop = 9 * 48;
-      isCalendarScrollInitialized = true;
-    } else if (scrollTop > 0) {
-      newBody.scrollTop = scrollTop;
-    }
+  if (newBody && scrollTop > 0) {
+    newBody.scrollTop = scrollTop;
   }
 }
 
@@ -1399,6 +1954,444 @@ function renderLineChart(stats: HeatmapStat[]) {
   }
 }
 
+// ── Notes rendering ───────────────────────────────────────────
+
+/** Trimmed note text or empty string. Notes are now their own DB column. */
+function noteText(s: { notes?: string | null }): string {
+  return (s.notes ?? "").trim();
+}
+
+function renderSessionNoteCard(s: SessionWithBreakdown): string {
+  const note = noteText(s);
+  if (!note) return "";
+  const labelBadge = s.label
+    ? `<span class="session-label-badge ${s.label.toLowerCase() === "personal" ? "personal" : "work"}">${escapeHtml(s.label)}</span>`
+    : "";
+  const hfBadge = s.hyperfocus ? `<span class="hf-badge-inline">⚡ Hyper Focus</span>` : "";
+  const endLabel = s.ended_at ? formatClock(s.ended_at) : "now";
+  const dur = formatDuration(s.duration_seconds);
+  return `
+    <article class="note-card" data-session-id="${s.id}">
+      <header class="note-card-head">
+        <div class="note-card-title">${escapeHtml(s.title)} ${labelBadge} ${hfBadge}</div>
+        <div class="note-card-meta mono" style="display:flex; align-items:center; gap: 8px;">
+          <span>${formatClock(s.started_at)}–${endLabel} · ${dur}</span>
+          <button class="ghost-btn small-btn edit-session-btn" title="Edit Session">Edit</button>
+        </div>
+      </header>
+      <div class="md-body note-card-body">${renderMarkdown(note)}</div>
+    </article>`;
+}
+
+// ── Daily goals panel ─────────────────────────────────────────
+
+function renderDailyGoals(goals: DailyGoal[]) {
+  const list  = document.getElementById("goals-list");
+  const count = document.getElementById("goals-count");
+  if (!list) return;
+
+  const doneCount = goals.filter(g => g.done).length;
+  if (count) {
+    count.textContent = goals.length
+      ? `${doneCount}/${goals.length} done`
+      : "";
+  }
+
+  if (goals.length === 0) {
+    list.innerHTML = '<li class="empty">No goals yet. Add one to get started.</li>';
+    return;
+  }
+
+  list.innerHTML = goals.map(g => `
+    <li class="goal-item ${g.done ? "done" : ""}" data-goal-id="${g.id}">
+      <label class="goal-check">
+        <input type="checkbox" class="goal-toggle" ${g.done ? "checked" : ""} />
+        <span class="goal-text">${escapeHtml(g.text)}</span>
+      </label>
+      <button type="button" class="goal-del ghost-btn small-btn" title="Delete goal">✕</button>
+    </li>
+  `).join("");
+}
+
+async function refreshDailyGoals() {
+  const day = viewedDay;
+  try {
+    const goals = await invoke<DailyGoal[]>("list_daily_goals", { day });
+    renderDailyGoals(goals);
+  } catch (e) {
+    console.error("Failed to load daily goals", e);
+  }
+}
+
+function renderDailyNotes(sessions: SessionWithBreakdown[]) {
+  const container = document.getElementById("daily-notes");
+  const count = document.getElementById("daily-notes-count");
+  if (!container) return;
+  const withNotes = sessions.filter((s) => noteText(s).length > 0);
+  if (count) count.textContent = withNotes.length ? `${withNotes.length} entr${withNotes.length === 1 ? "y" : "ies"}` : "";
+  if (withNotes.length === 0) {
+    container.innerHTML = isViewingToday()
+      ? '<p class="empty">No notes yet today. Write one when a focus session ends.</p>'
+      : '<p class="empty">No notes on this day.</p>';
+    return;
+  }
+  // Oldest-first reads more like a journal.
+  const ordered = [...withNotes].sort((a, b) => a.started_at - b.started_at);
+  container.innerHTML = ordered.map(renderSessionNoteCard).join("");
+}
+
+// ── Notes tab (monthly calendar + reader) ─────────────────────
+
+// Currently viewed month on the Notes tab. Initialised lazily.
+let notesViewYear  = new Date().getFullYear();
+let notesViewMonth = new Date().getMonth() + 1; // 1-12
+let notesSelectedDay: string | null = null;     // "YYYY-MM-DD"
+
+type NotesScope = "all" | "hyperfocus";
+type NotesLabel = "all" | "Work" | "Personal";
+let notesFilterScope: NotesScope = "all";
+let notesFilterLabel: NotesLabel = "all";
+
+// Sessions for the currently-viewed month. Cached so filter changes don't
+// re-hit the backend.
+let notesMonthSessions: SessionWithBreakdown[] = [];
+
+function dayOf(unixSecs: number): string {
+  const d = new Date(unixSecs * 1000);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function passesNotesFilter(s: SessionWithBreakdown): boolean {
+  if (notesFilterScope === "hyperfocus" && !s.hyperfocus) return false;
+  if (notesFilterLabel !== "all") {
+    const lbl = (s.label ?? "").toLowerCase();
+    if (lbl !== notesFilterLabel.toLowerCase()) return false;
+  }
+  return true;
+}
+
+const MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+
+function pad2(n: number): string { return n < 10 ? `0${n}` : String(n); }
+
+function todayISO(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+async function loadNotesMonth() {
+  const title = document.getElementById("notes-cal-title");
+  const grid  = document.getElementById("notes-cal-grid");
+  if (!title || !grid) return;
+  title.textContent = `${MONTH_NAMES[notesViewMonth - 1]} ${notesViewYear}`;
+
+  try {
+    notesMonthSessions = await invoke<SessionWithBreakdown[]>("get_sessions_for_month", { year: notesViewYear, month: notesViewMonth });
+  } catch (e) {
+    notesMonthSessions = [];
+    grid.innerHTML = `<p class="empty">Failed to load notes: ${escapeHtml(String(e))}</p>`;
+    return;
+  }
+  renderNotesMonth();
+}
+
+/**
+ * Re-render the calendar + reader using the cached `notesMonthSessions` and
+ * the current filter state. Cheap — no I/O — so filter chips can call this
+ * directly for instant feedback.
+ */
+function renderNotesMonth() {
+  const grid = document.getElementById("notes-cal-grid");
+  if (!grid) return;
+
+  // Compute the set of days that have at least one matching note.
+  const daysWithMatch = new Set<string>();
+  for (const s of notesMonthSessions) {
+    if (!passesNotesFilter(s)) continue;
+    if (noteText(s).length === 0) continue;
+    daysWithMatch.add(dayOf(s.started_at));
+  }
+
+  const firstOfMonth = new Date(notesViewYear, notesViewMonth - 1, 1);
+  const jsDow = firstOfMonth.getDay(); // 0=Sun..6=Sat
+  const leading = (jsDow + 6) % 7;     // shift so Mon=0
+  const daysInMonth = new Date(notesViewYear, notesViewMonth, 0).getDate();
+  const today = todayISO();
+
+  const cells: string[] = [];
+  for (let i = 0; i < leading; i++) cells.push(`<div class="notes-cal-cell blank"></div>`);
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${notesViewYear}-${pad2(notesViewMonth)}-${pad2(d)}`;
+    const has = daysWithMatch.has(iso);
+    const isToday = iso === today;
+    const isSelected = iso === notesSelectedDay;
+    const cls = [
+      "notes-cal-cell",
+      has ? "has-notes" : "",
+      isToday ? "today" : "",
+      isSelected ? "selected" : "",
+    ].filter(Boolean).join(" ");
+    cells.push(
+      `<button type="button" class="${cls}" data-day="${iso}" title="${iso}${has ? "" : " · no matching notes"}">
+         <span class="notes-cal-num">${d}</span>
+         ${has ? '<span class="notes-cal-dot"></span>' : ""}
+       </button>`
+    );
+  }
+  grid.innerHTML = cells.join("");
+
+  grid.querySelectorAll<HTMLButtonElement>(".notes-cal-cell[data-day]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const day = btn.getAttribute("data-day");
+      if (day) selectNotesDay(day);
+    });
+  });
+
+  // Auto-select: prefer the sticky selection if it still fits this month,
+  // otherwise fall back to today.
+  if (notesSelectedDay && notesSelectedDay.startsWith(`${notesViewYear}-${pad2(notesViewMonth)}`)) {
+    selectNotesDay(notesSelectedDay);
+  } else if (today.startsWith(`${notesViewYear}-${pad2(notesViewMonth)}`)) {
+    selectNotesDay(today);
+  }
+}
+
+function renderSessionEmptyCard(s: SessionWithBreakdown): string {
+  const endLabel = s.ended_at ? formatClock(s.ended_at) : "now";
+  const hfBadge = s.hyperfocus ? `<span class="hf-badge-inline">⚡ Hyper Focus</span>` : "";
+  return `
+    <article class="note-card note-card-empty" data-session-id="${s.id}">
+      <header class="note-card-head">
+        <div class="note-card-title">${escapeHtml(s.title)} ${hfBadge}</div>
+        <div class="note-card-meta mono" style="display:flex; align-items:center; gap: 8px;">
+          <span>${formatClock(s.started_at)}–${endLabel} · ${formatDuration(s.duration_seconds)}</span>
+          <button class="ghost-btn small-btn edit-session-btn" title="Edit Session">Edit</button>
+        </div>
+      </header>
+      <div class="note-card-nonote">No note written for this session.</div>
+    </article>`;
+}
+
+function selectNotesDay(iso: string) {
+  notesSelectedDay = iso;
+  document.querySelectorAll(".notes-cal-cell.selected").forEach((el) => el.classList.remove("selected"));
+  document.querySelector(`.notes-cal-cell[data-day="${iso}"]`)?.classList.add("selected");
+
+  const titleEl = document.getElementById("notes-reader-title");
+  const countEl = document.getElementById("notes-reader-count");
+  const reader  = document.getElementById("notes-reader");
+  if (!reader) return;
+
+  const [yStr, mStr, dStr] = iso.split("-");
+  const dateObj = new Date(Number(yStr), Number(mStr) - 1, Number(dStr));
+  const pretty = dateObj.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+  if (titleEl) titleEl.textContent = pretty;
+
+  const daySessionsAll = notesMonthSessions.filter((s) => dayOf(s.started_at) === iso);
+  const daySessions = daySessionsAll.filter(passesNotesFilter);
+
+  if (daySessions.length === 0) {
+    if (countEl) countEl.textContent = "";
+    if (daySessionsAll.length === 0) {
+      reader.innerHTML = '<p class="empty">No focus sessions on this day.</p>';
+    } else {
+      reader.innerHTML = `<p class="empty">${daySessionsAll.length} session${daySessionsAll.length === 1 ? "" : "s"} on this day, but none match the current filters.</p>`;
+    }
+    return;
+  }
+
+  const withNotesCount = daySessions.filter((s) => noteText(s).length > 0).length;
+  if (countEl) {
+    countEl.textContent =
+      `${daySessions.length} session${daySessions.length === 1 ? "" : "s"} · ` +
+      `${withNotesCount} note${withNotesCount === 1 ? "" : "s"}`;
+  }
+  const ordered = [...daySessions].sort((a, b) => a.started_at - b.started_at);
+  reader.innerHTML = ordered.map((s) =>
+    noteText(s).length > 0
+      ? renderSessionNoteCard(s)
+      : renderSessionEmptyCard(s)
+  ).join("");
+}
+
+// ── Reflection modal ──────────────────────────────────────────
+
+// Lazily-constructed WYSIWYG markdown editor for the reflection modal.
+// TipTap renders markdown syntax inline as the user types (bold, italic,
+// headings, lists, code, quotes, etc.) via StarterKit's input rules.
+let reflectionEditor: TiptapEditor | null = null;
+let editSessionEditor: TiptapEditor | null = null;
+
+let liveNotesEditor: TiptapEditor | null = null;
+let currentLiveNotes = "";
+let currentLiveNoteSessionId: number | null = null;
+
+function ensureLiveNotesEditor(): TiptapEditor | null {
+  if (liveNotesEditor) return liveNotesEditor;
+  const mount = document.getElementById("live-notes-editor");
+  if (!mount) return null;
+  liveNotesEditor = new TiptapEditor({
+    element: mount,
+    extensions: [
+      StarterKit,
+      Markdown.configure({ html: false, breaks: true, tightLists: true }),
+      Placeholder.configure({ placeholder: "Capture thoughts live..." }),
+    ],
+    content: "",
+    editorProps: {
+      attributes: { class: "md-body reflection-editor-content" },
+    },
+    onUpdate: ({ editor }) => {
+      const storage = (editor.storage as any).markdown;
+      if (storage && typeof storage.getMarkdown === "function") {
+         currentLiveNotes = storage.getMarkdown() as string;
+      } else {
+         currentLiveNotes = editor.getText();
+      }
+    }
+  });
+  return liveNotesEditor;
+}
+
+function ensureEditSessionEditor(): TiptapEditor | null {
+  if (editSessionEditor) return editSessionEditor;
+  const mount = document.getElementById("edit-session-notes");
+  if (!mount) return null;
+  editSessionEditor = new TiptapEditor({
+    element: mount,
+    extensions: [
+      StarterKit,
+      Markdown.configure({ html: false, breaks: true, tightLists: true }),
+      Placeholder.configure({ placeholder: "What did you focus on?" }),
+    ],
+    content: "",
+    editorProps: {
+      attributes: { class: "md-body reflection-editor-content" },
+    },
+  });
+  return editSessionEditor;
+}
+
+const OPTIONAL_PLACEHOLDER = "Add a note (optional). Markdown supported.";
+const REQUIRED_PLACEHOLDER =
+  "You just crushed a Hyper Focus session — capture what you did.\n\nStart with # What I shipped, - a list, **bold**, `code`… all rendered live.";
+
+function ensureReflectionEditor(saveBtn: HTMLButtonElement | null, requiredRef: () => boolean): TiptapEditor | null {
+  if (reflectionEditor) return reflectionEditor;
+  const mount = document.getElementById("reflection-editor");
+  if (!mount) return null;
+  reflectionEditor = new TiptapEditor({
+    element: mount,
+    extensions: [
+      StarterKit,
+      Markdown.configure({ html: false, breaks: true, tightLists: true }),
+      Placeholder.configure({ placeholder: OPTIONAL_PLACEHOLDER }),
+    ],
+    content: "",
+    editorProps: {
+      attributes: { class: "md-body reflection-editor-content" },
+    },
+    onUpdate: ({ editor }) => {
+      if (!saveBtn) return;
+      const md = (editor.storage as any).markdown.getMarkdown() as string;
+      saveBtn.disabled = requiredRef() ? md.trim().length === 0 : false;
+    },
+  });
+  return reflectionEditor;
+}
+
+/**
+ * Show the post-session reflection prompt. If the session had Hyper Focus
+ * enabled, the note is mandatory: Skip is hidden, Save is disabled until
+ * the note has content, and the modal can't be dismissed via Esc or backdrop.
+ */
+function openReflectionModal(sessionId: number) {
+  const modal    = document.getElementById("reflection-modal-overlay");
+  const content  = modal?.querySelector(".reflection-modal") as HTMLElement | null;
+  const idEl     = document.getElementById("reflection-session-id") as HTMLInputElement | null;
+  const ratingEl = document.getElementById("reflection-rating-val") as HTMLInputElement | null;
+  const subEl    = document.getElementById("reflection-sub");
+  const saveBtn  = document.getElementById("reflection-save") as HTMLButtonElement | null;
+  const skipBtn  = document.getElementById("reflection-skip") as HTMLButtonElement | null;
+  const hintEl   = document.getElementById("reflection-hint");
+  if (!modal || !idEl) return;
+
+  const session = cachedSessions.find((x) => x.id === sessionId);
+  const required = !!session?.hyperfocus;
+
+  idEl.value = String(sessionId);
+  if (ratingEl) ratingEl.value = "";
+  document.querySelectorAll("#reflection-rating .star").forEach((s) => s.classList.remove("active"));
+
+  if (subEl) {
+    if (session && session.ended_at) {
+      const badge = required ? ' <span class="hf-badge-inline">⚡ Hyper Focus</span>' : "";
+      subEl.innerHTML = `${escapeHtml(session.title)} · ${formatDuration(session.ended_at - session.started_at)}${badge}`;
+    } else {
+      subEl.textContent = "";
+    }
+  }
+
+  content?.classList.toggle("required-note", required);
+  if (skipBtn) skipBtn.hidden = required;
+  if (saveBtn) saveBtn.disabled = required; // enabled once the note has text
+  const headingEl = modal.querySelector(".reflection-head h2") as HTMLElement | null;
+  if (headingEl) headingEl.textContent = required ? "Log what you focused on ⚡" : "How did that go?";
+  if (hintEl) {
+    hintEl.innerHTML = required
+      ? "Note required · <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> to save"
+      : "<kbd>Esc</kbd> to skip · <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> to save";
+  }
+
+  const editor = ensureReflectionEditor(saveBtn, () => !!content?.classList.contains("required-note"));
+  if (editor) {
+    const existing = noteText(session ?? { notes: null });
+    if (existing) {
+      editor.commands.setContent(existing);
+    } else {
+      editor.commands.clearContent();
+    }
+    // Swap the placeholder text on the fly by patching the extension option.
+    const ph = editor.extensionManager.extensions.find((e) => e.name === "placeholder");
+    if (ph) {
+      ph.options.placeholder = required ? REQUIRED_PLACEHOLDER : OPTIONAL_PLACEHOLDER;
+      editor.view.dispatch(editor.state.tr); // trigger placeholder re-render
+    }
+    // If we pre-populated, enable Save immediately in required mode.
+    if (saveBtn && existing && required) saveBtn.disabled = false;
+  }
+
+  modal.hidden = false;
+  setTimeout(() => editor?.commands.focus("end"), 30);
+}
+
+function getEditSessionMarkdown(): string {
+  if (!editSessionEditor) return "";
+  try {
+    const storage = (editSessionEditor.storage as any).markdown;
+    if (storage && typeof storage.getMarkdown === "function") {
+      const md = storage.getMarkdown();
+      if (typeof md === "string" && md.trim().length > 0) return md.trim();
+    }
+  } catch { /* fall through */ }
+  return editSessionEditor.getText().trim();
+}
+
+function getReflectionMarkdown(): string {
+  if (!reflectionEditor) return "";
+  try {
+    const storage = (reflectionEditor.storage as any).markdown;
+    if (storage && typeof storage.getMarkdown === "function") {
+      const md = storage.getMarkdown();
+      if (typeof md === "string" && md.trim().length > 0) return md.trim();
+    }
+  } catch { /* fall through */ }
+  // Fallback: if the markdown serializer isn't wired up (e.g. because a
+  // package version mismatch drops the storage), grab plain text so the
+  // note is never silently lost.
+  return reflectionEditor.getText().trim();
+}
+
 // ── Wire up ───────────────────────────────────────────────────
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -1414,6 +2407,8 @@ window.addEventListener("DOMContentLoaded", () => {
   const focusDesc   = document.getElementById("focus-desc")   as HTMLInputElement | null;
   const focusLabelToggle = document.getElementById("focus-label-toggle");
   const focusStopBtn = document.getElementById("focus-stop");
+  const focusPauseBtn = document.getElementById("focus-pause");
+  const focusResumeBtn = document.getElementById("focus-resume");
 
   if (focusLabelToggle) {
     focusLabelToggle.addEventListener("click", (e) => {
@@ -1437,6 +2432,59 @@ window.addEventListener("DOMContentLoaded", () => {
       if (targetId) {
         document.getElementById(targetId)?.classList.add("active");
       }
+
+      // Scroll weekly calendar to 7 AM on first open (tab is now visible)
+      if (targetId === "tab-weekly") {
+        const calBody = document.querySelector<HTMLElement>(".calendar-body");
+        if (calBody && calBody.scrollTop === 0) {
+          // 48px per hour → 7 AM = 336px
+          calBody.scrollTop = 7 * 48;
+        }
+      }
+
+      if (targetId === "tab-notes") {
+        loadNotesMonth();
+      }
+    });
+  });
+
+  // ── Notes tab month navigation ───────────────────────────────
+  document.getElementById("notes-prev")?.addEventListener("click", () => {
+    notesViewMonth -= 1;
+    if (notesViewMonth < 1) { notesViewMonth = 12; notesViewYear -= 1; }
+    notesSelectedDay = null;
+    loadNotesMonth();
+  });
+  document.getElementById("notes-next")?.addEventListener("click", () => {
+    notesViewMonth += 1;
+    if (notesViewMonth > 12) { notesViewMonth = 1; notesViewYear += 1; }
+    notesSelectedDay = null;
+    loadNotesMonth();
+  });
+  document.getElementById("notes-today")?.addEventListener("click", () => {
+    const d = new Date();
+    notesViewYear = d.getFullYear();
+    notesViewMonth = d.getMonth() + 1;
+    notesSelectedDay = todayISO();
+    loadNotesMonth();
+  });
+  document.getElementById("notes-refresh")?.addEventListener("click", () => {
+    loadNotesMonth();
+  });
+
+  // Filter chips — click sets the active value in its group and re-renders
+  // from the cached month data.
+  document.querySelectorAll<HTMLElement>(".notes-filters .filter-group").forEach((group) => {
+    const kind = group.getAttribute("data-filter"); // "scope" | "label"
+    group.querySelectorAll<HTMLButtonElement>(".filter-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        group.querySelectorAll(".filter-chip").forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
+        const value = chip.getAttribute("data-value") ?? "all";
+        if (kind === "scope")      notesFilterScope = value as NotesScope;
+        else if (kind === "label") notesFilterLabel = value as NotesLabel;
+        renderNotesMonth();
+      });
     });
   });
 
@@ -1459,7 +2507,7 @@ window.addEventListener("DOMContentLoaded", () => {
     if (!title) { showToast("Give this focus session a title", "error"); return; }
     const description = focusDesc?.value.trim() || null;
     try {
-      await invoke("start_session", { title, label, description });
+      await invoke("start_session", { title, label, description, hyperfocus: hyperFocusActive });
       focusTitle.value = "";
       if (focusDesc) {
         focusDesc.value = "";
@@ -1468,28 +2516,101 @@ window.addEventListener("DOMContentLoaded", () => {
       if (descToggle && descToggle.parentElement) {
         descToggle.parentElement.hidden = false;
       }
+      // Starting a session always records against today — jump back so the
+      // new session shows up in the timeline the user is looking at.
+      if (!isViewingToday()) viewedDay = currentTodayISO();
       await refreshAll();
       showToast(`Focus started: ${title}`);
     } catch (e) { showToast(`Failed: ${e}`, "error"); }
   });
 
+  focusPauseBtn?.addEventListener("click", async () => {
+    try {
+      const activeSession = cachedSessions.find((s) => s.ended_at === null);
+      if (activeSession) {
+          if (currentLiveNotes) {
+              try {
+                  await invoke("update_session", {
+                      id: activeSession.id,
+                      title: activeSession.title,
+                      label: activeSession.label,
+                      description: activeSession.description,
+                      notes: currentLiveNotes,
+                      rating: activeSession.rating
+                  });
+              } catch (e) { console.error("Failed to save live notes before pause", e); }
+          }
+          
+          const match = activeSession.title.match(/^(.*)_(\d+)$/);
+          let baseTitle = activeSession.title;
+          let seq = 1;
+          if (match) {
+             baseTitle = match[1];
+             seq = parseInt(match[2], 10);
+          }
+          
+          pausedFocusSession = {
+              baseTitle,
+              currentSequence: seq,
+              label: activeSession.label,
+              description: activeSession.description,
+              hyperfocus: !!activeSession.hyperfocus
+          };
+          savePausedSession(pausedFocusSession);
+          
+          await invoke("stop_session");
+          await refreshAll();
+          showToast("Focus session paused");
+      }
+    } catch (e) { showToast(`Failed: ${e}`, "error"); }
+  });
+
+  focusResumeBtn?.addEventListener("click", async () => {
+     if (!pausedFocusSession) return;
+     try {
+       const newTitle = `${pausedFocusSession.baseTitle}_${pausedFocusSession.currentSequence + 1}`;
+       await invoke("start_session", {
+           title: newTitle,
+           label: pausedFocusSession.label,
+           description: pausedFocusSession.description,
+           hyperfocus: pausedFocusSession.hyperfocus
+       });
+       savePausedSession(null);
+       pausedFocusSession = null;
+       await refreshAll();
+       showToast(`Resumed: ${newTitle}`);
+     } catch(e) { showToast(`Failed to resume: ${e}`, "error"); }
+  });
+
   focusStopBtn?.addEventListener("click", async () => {
     try {
+      if (pausedFocusSession) {
+         savePausedSession(null);
+         pausedFocusSession = null;
+         await refreshAll();
+         showToast("Focus session ended");
+         return;
+      }
+      
+      const activeSession = cachedSessions.find((s) => s.ended_at === null);
+      if (activeSession && currentLiveNotes) {
+          try {
+              await invoke("update_session", {
+                  id: activeSession.id,
+                  title: activeSession.title,
+                  label: activeSession.label,
+                  description: activeSession.description,
+                  notes: currentLiveNotes,
+                  rating: activeSession.rating
+              });
+          } catch (e) { console.error("Failed to save live notes before stop", e); }
+      }
+      
       const stoppedId: number | null = await invoke("stop_session");
       await refreshAll();
       showToast("Focus session ended");
       if (stoppedId) {
-          const reflectionModal = document.getElementById("reflection-modal-overlay");
-          const reflectionId = document.getElementById("reflection-session-id") as HTMLInputElement;
-          const reflectionNote = document.getElementById("reflection-note") as HTMLTextAreaElement;
-          const reflectionRatingVal = document.getElementById("reflection-rating-val") as HTMLInputElement;
-          if (reflectionModal && reflectionId) {
-              reflectionId.value = stoppedId.toString();
-              if (reflectionNote) reflectionNote.value = "";
-              if (reflectionRatingVal) reflectionRatingVal.value = "";
-              document.querySelectorAll("#reflection-rating .star").forEach(s => s.classList.remove("active"));
-              reflectionModal.hidden = false;
-          }
+          openReflectionModal(stoppedId);
       }
     } catch (e) { showToast(`Failed: ${e}`, "error"); }
   });
@@ -1513,6 +2634,63 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   refreshBtn?.addEventListener("click", () => refreshAll());
+
+  // ── Day navigation (prev / next / today) ─────────────────────
+  document.getElementById("day-prev")?.addEventListener("click", () => {
+    shiftViewedDay(-1);
+    refreshAll();
+  });
+  document.getElementById("day-next")?.addEventListener("click", () => {
+    if (isViewingToday()) return;
+    shiftViewedDay(1);
+    refreshAll();
+  });
+  document.getElementById("day-today")?.addEventListener("click", () => {
+    if (isViewingToday()) return;
+    viewedDay = currentTodayISO();
+    refreshAll();
+  });
+
+  // ── Daily goals ──────────────────────────────────────────────
+  const goalsForm  = document.getElementById("goals-form")  as HTMLFormElement | null;
+  const goalsInput = document.getElementById("goals-input") as HTMLInputElement | null;
+  const goalsList  = document.getElementById("goals-list");
+
+  goalsForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!goalsInput) return;
+    const text = goalsInput.value.trim();
+    if (!text) return;
+    try {
+      await invoke("add_daily_goal", { day: viewedDay, text });
+      goalsInput.value = "";
+      await refreshDailyGoals();
+    } catch (err) { showToast(`Failed: ${err}`, "error"); }
+  });
+
+  goalsList?.addEventListener("change", async (e) => {
+    const target = e.target as HTMLInputElement;
+    if (!target.classList.contains("goal-toggle")) return;
+    const li = target.closest<HTMLElement>(".goal-item");
+    const id = Number(li?.dataset.goalId);
+    if (!id) return;
+    try {
+      await invoke("set_daily_goal_done", { id, done: target.checked });
+      await refreshDailyGoals();
+    } catch (err) { showToast(`Failed: ${err}`, "error"); }
+  });
+
+  goalsList?.addEventListener("click", async (e) => {
+    const target = e.target as HTMLElement;
+    if (!target.classList.contains("goal-del")) return;
+    const li = target.closest<HTMLElement>(".goal-item");
+    const id = Number(li?.dataset.goalId);
+    if (!id) return;
+    try {
+      await invoke("delete_daily_goal", { id });
+      await refreshDailyGoals();
+    } catch (err) { showToast(`Failed: ${err}`, "error"); }
+  });
 
   // ── Work day toggle ──────────────────────────────────────────
 
@@ -1565,6 +2743,7 @@ window.addEventListener("DOMContentLoaded", () => {
   const sSleepTime  = document.getElementById("s-sleep-time")  as HTMLInputElement | null;
   const sMinUsage   = document.getElementById("s-min-usage")   as HTMLInputElement | null;
   const sTheme      = document.getElementById("s-theme")       as HTMLSelectElement | null;
+  const sAutostart  = document.getElementById("s-autostart")   as HTMLButtonElement | null;
 
   // Populate with saved values
   if (sWorkHours)  sWorkHours.value  = String(settings.workHours);
@@ -1572,6 +2751,74 @@ window.addEventListener("DOMContentLoaded", () => {
   if (sSleepTime)  sSleepTime.value  = settings.sleepTime;
   if (sMinUsage)   sMinUsage.value   = String(settings.minUsageSeconds ?? 60);
   if (sTheme)      sTheme.value      = settings.theme ?? "dark";
+
+  if (sAutostart) {
+    isAutostartEnabled()
+      .then((on) => { sAutostart.setAttribute("aria-checked", String(on)); })
+      .catch(() => {});
+    sAutostart.addEventListener("click", async () => {
+      const next = sAutostart.getAttribute("aria-checked") !== "true";
+      try {
+        if (next) {
+          await enableAutostart();
+        } else {
+          await disableAutostart();
+        }
+        sAutostart.setAttribute("aria-checked", String(next));
+      } catch (err) {
+        console.error("autostart toggle failed", err);
+        const actual = await isAutostartEnabled().catch(() => next);
+        sAutostart.setAttribute("aria-checked", String(actual));
+      }
+    });
+  }
+
+  // Google Calendar Integration
+  const btnGcalConnect = document.getElementById("btn-gcal-connect") as HTMLButtonElement | null;
+  const gcalStatus = document.getElementById("gcal-status") as HTMLDivElement | null;
+
+  async function updateGcalStatus() {
+    try {
+      const isConnected: boolean = await invoke("get_google_calendar_status");
+      if (btnGcalConnect && gcalStatus) {
+        if (isConnected) {
+          btnGcalConnect.textContent = "Disconnect";
+          btnGcalConnect.classList.remove("primary-btn");
+          btnGcalConnect.classList.add("outline-btn");
+          gcalStatus.style.display = "block";
+        } else {
+          btnGcalConnect.textContent = "Connect";
+          btnGcalConnect.classList.remove("outline-btn");
+          btnGcalConnect.classList.add("primary-btn");
+          gcalStatus.style.display = "none";
+        }
+      }
+    } catch (e) { console.error("Failed to fetch gcal status", e); }
+  }
+
+  if (btnGcalConnect) {
+    updateGcalStatus();
+    btnGcalConnect.addEventListener("click", async () => {
+      try {
+        const isConnected: boolean = await invoke("get_google_calendar_status");
+        if (isConnected) {
+          await invoke("disconnect_google_calendar");
+        } else {
+          btnGcalConnect.textContent = "Connecting...";
+          btnGcalConnect.disabled = true;
+          await invoke("connect_google_calendar");
+          btnGcalConnect.disabled = false;
+        }
+        await updateGcalStatus();
+      } catch (e) {
+        console.error("GCal connection error", e);
+        if (btnGcalConnect) {
+           btnGcalConnect.disabled = false;
+        }
+        await updateGcalStatus();
+      }
+    });
+  }
 
   function applyTheme() {
     document.documentElement.dataset.theme = settings.theme ?? "dark";
@@ -1623,18 +2870,27 @@ window.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
     if (target.classList.contains("edit-session-btn")) {
-      const item = target.closest(".timeline-item") as HTMLElement;
+      const item = target.closest(".timeline-item, .note-card") as HTMLElement;
       if (!item) return;
       const idStr = item.getAttribute("data-session-id");
       if (!idStr) return;
       
       const id = parseInt(idStr, 10);
-      const session = cachedSessions.find(s => s.id === id);
+      const session = cachedSessions.find(s => s.id === id) || notesMonthSessions.find(s => s.id === id);
       if (!session) return;
       
       if (editId) editId.value = session.id.toString();
       if (editTitle) editTitle.value = session.title || "";
       if (editDesc) editDesc.value = session.description || "";
+      
+      const editor = ensureEditSessionEditor();
+      if (editor) {
+        if (session.notes) {
+          editor.commands.setContent(session.notes);
+        } else {
+          editor.commands.clearContent();
+        }
+      }
       
       if (editLabelToggle) {
         editLabelToggle.querySelectorAll(".segment").forEach(s => {
@@ -1679,11 +2935,20 @@ window.addEventListener("DOMContentLoaded", () => {
     const activeSegment = editLabelToggle?.querySelector(".segment.active") as HTMLElement;
     const label = activeSegment ? activeSegment.dataset.value || null : null;
     const description = editDesc?.value.trim() || null;
+    const notes = getEditSessionMarkdown() || null;
     const ratingInput = document.getElementById("edit-session-rating-val") as HTMLInputElement;
     const rating = ratingInput?.value ? parseInt(ratingInput.value, 10) : null;
-    
+
+    // Guard: if this was a Hyper Focus session, we still require a note.
+    const currentSession = cachedSessions.find(s => s.id === id);
+    if (currentSession?.hyperfocus && !notes) {
+      showToast("Hyper Focus sessions must keep a note", "error");
+      ensureEditSessionEditor()?.commands.focus("end");
+      return;
+    }
+
     try {
-      await invoke("update_session", { id, title, label, description, rating });
+      await invoke("update_session", { id, title, label, description, notes, rating });
       if (editModalOverlay) editModalOverlay.hidden = true;
       await refreshAll();
       showToast(`Log updated`);
@@ -1713,16 +2978,53 @@ window.addEventListener("DOMContentLoaded", () => {
       });
   });
 
+  // ── Hyper Focus wiring ────────────────────────────────────────
+  // The switch-detection logic and warning UI live at module scope
+  // (see setHyperFocus / handleFocusSwitch / dismissHyperFocusOverlay).
+  // Here we just wire the DOM controls and the Rust focus-switch event.
+  const hfToggleBtn = document.getElementById("hyperfocus-toggle") as HTMLButtonElement | null;
+  hfToggleBtn?.setAttribute("aria-checked", String(hyperFocusActive));
+  hfToggleBtn?.addEventListener("click", async () => {
+    const next = !hyperFocusActive;
+    setHyperFocus(next);
+    if (next) {
+      // Warnings when minimized rely on OS notifications — ask now, not later.
+      try {
+        const granted = await isPermissionGranted();
+        if (!granted) await requestPermission();
+      } catch { /* ignore */ }
+      showToast("⚡ Hyper Focus on — I'll drag you back if you switch too much");
+    } else {
+      dismissHyperFocusOverlay();
+      showToast("Hyper Focus off");
+    }
+  });
+
+  document.getElementById("hyperfocus-dismiss")?.addEventListener("click", () => {
+    dismissHyperFocusOverlay();
+  });
+
+  listen<{ from: string; to: string }>("focus-switch", (evt) => {
+    handleFocusSwitch(evt.payload.from, evt.payload.to);
+  });
+
   // ── Reflection Modal ─────────────────────────────────────────
   const reflectionModal = document.getElementById("reflection-modal-overlay");
   const reflectionForm = document.getElementById("reflection-form") as HTMLFormElement;
-  
+
+  const isReflectionRequired = () =>
+    !!reflectionModal?.querySelector(".reflection-modal.required-note");
+
+  // Note-content changes drive Save enablement via TipTap's onUpdate — see
+  // ensureReflectionEditor(). No textarea listener needed here.
+
   document.getElementById("reflection-skip")?.addEventListener("click", () => {
+      if (isReflectionRequired()) return; // guard: hidden but be defensive
       if (reflectionModal) reflectionModal.hidden = true;
   });
 
   reflectionModal?.addEventListener("click", (e) => {
-      if (e.target === reflectionModal) {
+      if (e.target === reflectionModal && !isReflectionRequired()) {
           reflectionModal.hidden = true;
       }
   });
@@ -1730,36 +3032,173 @@ window.addEventListener("DOMContentLoaded", () => {
   reflectionForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const idInput = document.getElementById("reflection-session-id") as HTMLInputElement;
-      const noteInput = document.getElementById("reflection-note") as HTMLTextAreaElement;
       const ratingInput = document.getElementById("reflection-rating-val") as HTMLInputElement;
-      
+
       if (!idInput || !idInput.value) return;
       const id = parseInt(idInput.value, 10);
       const session = cachedSessions.find(s => s.id === id);
       if (!session) return;
-      
+
       const rating = ratingInput.value ? parseInt(ratingInput.value, 10) : session.rating;
-      let description = session.description || "";
-      const note = noteInput.value.trim();
-      
-      if (note) {
-          description = description ? `${description}\n\nReflection: ${note}` : `Reflection: ${note}`;
+      const note = getReflectionMarkdown();
+
+      if (isReflectionRequired() && !note) {
+          showToast("A note is required for Hyper Focus sessions", "error");
+          reflectionEditor?.commands.focus("end");
+          return;
       }
+
+      // Notes and description are independent fields — the reflection modal
+      // only touches notes; description stays as whatever the user set at
+      // session start.
+      const description = session.description ?? null;
+      const notes = note || null;
       
       try {
-          await invoke("update_session", { 
-              id, 
-              title: session.title, 
-              label: session.label, 
-              description: description || null,
-              rating 
+          await invoke("update_session", {
+              id,
+              title: session.title,
+              label: session.label,
+              description,
+              notes,
+              rating,
           });
           if (reflectionModal) reflectionModal.hidden = true;
           await refreshAll();
+          // If the Notes tab is currently visible, re-pull the month so today's
+          // brand-new note appears on the calendar without needing a tab switch.
+          if (document.getElementById("tab-notes")?.classList.contains("active")) {
+            loadNotesMonth();
+          }
           showToast("Reflection saved!");
       } catch (err) {
           showToast(`Failed to save reflection: ${err}`, "error");
       }
+  });
+
+  // ── Global Keyboard Shortcuts ──────────────
+  // Handles Esc for dismissing modals, and app-level keyboard shortcuts
+  // (Start/Stop focus, Work controls, etc.)
+  document.addEventListener("keydown", (e) => {
+    // 1. Unmodified Keys
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === "Escape") {
+        const hfOverlay = document.getElementById("hyperfocus-overlay");
+        if (hfOverlay && !hfOverlay.hidden) {
+          dismissHyperFocusOverlay();
+          e.preventDefault();
+          return;
+        }
+        if (reflectionModal && !reflectionModal.hidden) {
+          if (isReflectionRequired()) {
+            reflectionEditor?.commands.focus("end");
+          } else {
+            reflectionModal.hidden = true;
+          }
+          e.preventDefault();
+          return;
+        }
+        if (editModalOverlay && !editModalOverlay.hidden) {
+          editModalOverlay.hidden = true;
+          e.preventDefault();
+          return;
+        }
+        return;
+      }
+
+      // / to focus input (Vim search style), but ignore if already typing
+      if (e.key === "/") {
+        const activeNode = document.activeElement?.nodeName.toLowerCase();
+        const isEditable = activeNode === "input" || activeNode === "textarea" || document.activeElement?.getAttribute("contenteditable") === "true";
+        if (!isEditable) {
+          e.preventDefault();
+          document.getElementById("focus-title")?.focus();
+          return;
+        }
+      }
+    }
+
+    // 2. Alt/Option + Number for Tab Navigation
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      const match = e.key.match(/^[1-6]$/);
+      if (match) {
+        e.preventDefault();
+        const tabBtns = document.querySelectorAll(".tab-btn");
+        const idx = parseInt(match[0]) - 1;
+        if (tabBtns[idx]) {
+          (tabBtns[idx] as HTMLElement).click();
+        }
+        return;
+      }
+    }
+
+    // 3. Command/Ctrl shortcuts
+    const cmdOrCtrl = navigator.userAgent.toLowerCase().includes("mac") ? e.metaKey : e.ctrlKey;
+
+    if (cmdOrCtrl) {
+      // Cmd/Ctrl + C: Stop Focus Session (like terminal interrupt)
+      if (e.key.toLowerCase() === "c" && !e.shiftKey) {
+        const selection = window.getSelection()?.toString().trim() || "";
+        if (selection === "") {
+          const focusActive = document.getElementById("focus-active");
+          if (focusActive && !focusActive.hidden) {
+            e.preventDefault();
+            document.getElementById("focus-stop")?.click();
+            return;
+          }
+        }
+      }
+
+      // Cmd/Ctrl + D: Stop Work Day (like terminal EOF)
+      if (e.key.toLowerCase() === "d" && !e.shiftKey) {
+        if (workState.status === "working" || workState.status === "lunch") {
+           e.preventDefault();
+           document.getElementById("btn-stop-work")?.click();
+           return;
+        }
+      }
+
+      // Cmd/Ctrl + Z: Toggle Break (like terminal suspend)
+      if (e.key.toLowerCase() === "z" && !e.shiftKey) {
+        if (workState.status === "working" || workState.status === "lunch") {
+           const activeNode = document.activeElement?.nodeName.toLowerCase();
+           const isEditable = activeNode === "input" || activeNode === "textarea" || document.activeElement?.getAttribute("contenteditable") === "true";
+           if (!isEditable) {
+             e.preventDefault();
+             if (workState.status === "working") {
+                document.getElementById("btn-lunch")?.click();
+             } else if (workState.status === "lunch") {
+                document.getElementById("btn-resume-work")?.click();
+             }
+             return;
+           }
+        }
+      }
+
+      // Cmd/Ctrl + U: Clear input (like bash clear line)
+      if (e.key.toLowerCase() === "u" && !e.shiftKey) {
+        if (document.activeElement?.id === "focus-title") {
+           e.preventDefault();
+           (document.activeElement as HTMLInputElement).value = "";
+           return;
+        }
+      }
+
+      // Cmd/Ctrl + Enter: Save/Submit modals
+      if (e.key === "Enter") {
+        if (reflectionModal && !reflectionModal.hidden) {
+          e.preventDefault();
+          reflectionForm?.requestSubmit();
+          return;
+        }
+        if (editModalOverlay && !editModalOverlay.hidden) {
+          e.preventDefault();
+          const editForm = document.getElementById("edit-session-form") as HTMLFormElement | null;
+          editForm?.requestSubmit();
+          return;
+        }
+      }
+    }
   });
 
   // ── Tauri event listeners ─────────────────────────────────────
@@ -1770,6 +3209,36 @@ window.addEventListener("DOMContentLoaded", () => {
       `${event.payload.app} is over its daily limit (${formatDuration(event.payload.used)})`,
       "error"
     );
+  });
+
+  // ── Weekly Calendar Zoom ──────────────────────────────────────
+  let calendarZoom = 48; // px per hour (default)
+
+  const updateCalendarZoom = () => {
+      const totalHeight = calendarZoom * 24;
+      document.documentElement.style.setProperty('--calendar-height', `${totalHeight}px`);
+  };
+
+  document.getElementById('zoom-in-btn')?.addEventListener('click', () => {
+      calendarZoom = Math.min(calendarZoom + 12, 144); // Max zoom: 144px per hour
+      updateCalendarZoom();
+  });
+
+  document.getElementById('zoom-out-btn')?.addEventListener('click', () => {
+      calendarZoom = Math.max(calendarZoom - 12, 24); // Min zoom: 24px per hour
+      updateCalendarZoom();
+  });
+
+  document.getElementById('refresh-timeline-btn')?.addEventListener('click', refreshAll);
+
+  document.getElementById('daily-zoom-in-btn')?.addEventListener('click', () => {
+      calendarZoom = Math.min(calendarZoom + 12, 144);
+      updateCalendarZoom();
+  });
+
+  document.getElementById('daily-zoom-out-btn')?.addEventListener('click', () => {
+      calendarZoom = Math.max(calendarZoom - 12, 24);
+      updateCalendarZoom();
   });
 
   // ── Init ──────────────────────────────────────────────────────
@@ -1784,7 +3253,9 @@ window.addEventListener("DOMContentLoaded", () => {
   let lastNotifiedMinute = 0;
   
   async function checkProlongedFocus() {
-    const active = cachedSessions.find((s) => s.ended_at === null);
+    const active = cachedActiveSession
+      ?? cachedSessions.find((s) => s.ended_at === null)
+      ?? null;
     if (!active) {
       lastNotifiedMinute = 0;
       return;
@@ -1814,10 +3285,21 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function updateNowIndicator() {
+      const nowIndicator = document.getElementById("now-indicator");
+      if (nowIndicator) {
+          const now = new Date();
+          const nowHour = now.getHours() + now.getMinutes() / 60;
+          const nowTopPct = (nowHour / 24) * 100;
+          nowIndicator.style.top = `${nowTopPct}%`;
+      }
+  }
+
   window.setInterval(() => {
     updateFocusElapsed();
     updateDayCounters(cachedSessions);
     tickNowLine();
+    updateNowIndicator();
     updateTimeEmoji();
     checkProlongedFocus();
   }, 1000);

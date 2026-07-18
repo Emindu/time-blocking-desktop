@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Build-time secrets (Google OAuth installed-app credentials)
+.env
+src-tauri/.env

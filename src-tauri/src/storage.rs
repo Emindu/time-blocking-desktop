@@ -28,7 +28,9 @@ pub struct SessionRow {
     pub day: String,
     pub label: Option<String>,
     pub description: Option<String>,
+    pub notes: Option<String>,
     pub rating: Option<u8>,
+    pub hyperfocus: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +49,9 @@ pub struct SessionWithBreakdown {
     pub apps: Vec<SessionAppRow>,
     pub label: Option<String>,
     pub description: Option<String>,
+    pub notes: Option<String>,
     pub rating: Option<u8>,
+    pub hyperfocus: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +59,7 @@ pub struct WeeklySessionSummary {
     pub title: String,
     pub started_at: i64,
     pub duration_seconds: i64,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +74,16 @@ pub struct DailyStat {
 pub struct HeatmapStat {
     pub day: String,
     pub focus_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRow {
+    pub id: i64,
+    pub day: String,
+    pub text: String,
+    pub done: bool,
+    pub position: i64,
+    pub created_at: i64,
 }
 
 pub struct Storage {
@@ -113,6 +128,21 @@ impl Storage {
                 PRIMARY KEY (session_id, app),
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS key_value (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS goals (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                day        TEXT NOT NULL,
+                text       TEXT NOT NULL,
+                done       INTEGER NOT NULL DEFAULT 0,
+                position   INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_goals_day ON goals(day);
             "#,
         )?;
         
@@ -120,10 +150,55 @@ impl Storage {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN label TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN description TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN rating INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN hyperfocus INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN notes TEXT", []);
+
+        // One-time migration: earlier versions stored the reflection note as
+        // "Reflection: <text>" appended to `description`. Split it out into
+        // its own `notes` column so callers can treat them as independent
+        // fields. Only rows that still have the legacy marker are touched.
+        let _ = conn.execute(
+            "UPDATE sessions
+             SET notes = TRIM(SUBSTR(description, INSTR(description, 'Reflection:') + LENGTH('Reflection:'))),
+                 description = CASE
+                     WHEN INSTR(description, 'Reflection:') = 1 THEN NULL
+                     ELSE TRIM(SUBSTR(description, 1, INSTR(description, 'Reflection:') - 1))
+                 END
+             WHERE notes IS NULL
+               AND description IS NOT NULL
+               AND INSTR(description, 'Reflection:') > 0",
+            [],
+        );
+        // Empty strings → NULL for cleanliness (both columns).
+        let _ = conn.execute("UPDATE sessions SET description = NULL WHERE TRIM(IFNULL(description,'')) = ''", []);
+        let _ = conn.execute("UPDATE sessions SET notes = NULL WHERE TRIM(IFNULL(notes,'')) = ''", []);
         
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let res = conn.query_row(
+            "SELECT value FROM key_value WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        );
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO key_value (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn add_seconds(&self, app: &str, seconds: i64) -> Result<()> {
@@ -139,6 +214,10 @@ impl Storage {
 
     pub fn get_today_usage(&self) -> Result<Vec<UsageRow>> {
         let day = today();
+        self.get_usage_for_day(&day)
+    }
+
+    pub fn get_usage_for_day(&self, day: &str) -> Result<Vec<UsageRow>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT u.app, u.seconds, l.limit_seconds
@@ -236,12 +315,13 @@ impl Storage {
             let mut focus_seconds = 0;
             let mut sessions = Vec::new();
             
-            if let Ok(mut stmt) = conn.prepare("SELECT title, started_at, IFNULL(ended_at, strftime('%s', 'now')) - started_at FROM sessions WHERE day = ?1") {
+            if let Ok(mut stmt) = conn.prepare("SELECT title, started_at, IFNULL(ended_at, strftime('%s', 'now')) - started_at, label FROM sessions WHERE day = ?1") {
                 let sessions_iter = stmt.query_map(params![day_str], |row| {
                     Ok(WeeklySessionSummary {
                         title: row.get(0)?,
                         started_at: row.get(1)?,
                         duration_seconds: row.get(2)?,
+                        label: row.get(3)?,
                     })
                 });
                 
@@ -292,7 +372,7 @@ impl Storage {
     }
 
     /// Stop any active session, then start a new one. Returns new session id.
-    pub fn start_session(&self, title: &str, label: Option<String>, description: Option<String>) -> Result<i64> {
+    pub fn start_session(&self, title: &str, label: Option<String>, description: Option<String>, hyperfocus: bool) -> Result<i64> {
         let now = now_secs();
         let day = today();
         let conn = self.conn.lock();
@@ -302,10 +382,22 @@ impl Storage {
             params![now],
         )?;
         conn.execute(
-            "INSERT INTO sessions(title, started_at, ended_at, day, label, description) VALUES(?1, ?2, NULL, ?3, ?4, ?5)",
-            params![title, now, day, label, description],
+            "INSERT INTO sessions(title, started_at, ended_at, day, label, description, hyperfocus) VALUES(?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+            params![title, now, day, label, description, hyperfocus as i64],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Mark a session's hyperfocus flag. Once set true, callers should
+    /// prefer not to unset (see UI: hyperfocus is "sticky per session"),
+    /// but this method accepts both values for symmetry.
+    pub fn set_session_hyperfocus(&self, id: i64, active: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET hyperfocus = ?1 WHERE id = ?2",
+            params![active as i64, id],
+        )?;
+        Ok(())
     }
 
     /// Stop the currently active session (if any). Returns the ID of the stopped session.
@@ -329,12 +421,14 @@ impl Storage {
         Ok(active_id)
     }
 
-    /// Update an existing session's metadata.
-    pub fn update_session(&self, id: i64, title: &str, label: Option<String>, description: Option<String>, rating: Option<u8>) -> Result<()> {
+    /// Update an existing session's metadata. `notes` is an independent
+    /// field from `description` — see the mandatory-note flow for Hyper
+    /// Focus sessions.
+    pub fn update_session(&self, id: i64, title: &str, label: Option<String>, description: Option<String>, notes: Option<String>, rating: Option<u8>) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE sessions SET title = ?1, label = ?2, description = ?3, rating = ?4 WHERE id = ?5",
-            params![title, label, description, rating, id],
+            "UPDATE sessions SET title = ?1, label = ?2, description = ?3, notes = ?4, rating = ?5 WHERE id = ?6",
+            params![title, label, description, notes, rating, id],
         )?;
         Ok(())
     }
@@ -354,7 +448,7 @@ impl Storage {
 
     pub fn get_active_session(&self) -> Result<Option<SessionRow>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, title, started_at, ended_at, day, label, description, rating FROM sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1")?;
+        let mut stmt = conn.prepare("SELECT id, title, started_at, ended_at, day, label, description, notes, rating, hyperfocus FROM sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1")?;
         let row = stmt.query_row([], |row| {
             Ok(SessionRow {
                 id: row.get(0)?,
@@ -364,7 +458,9 @@ impl Storage {
                 day: row.get(4)?,
                 label: row.get(5)?,
                 description: row.get(6)?,
-                rating: row.get(7)?,
+                notes: row.get(7)?,
+                rating: row.get(8)?,
+                hyperfocus: row.get::<_, i64>(9)? != 0,
             })
         }).ok();
         Ok(row)
@@ -384,14 +480,20 @@ impl Storage {
     /// Return today's sessions ordered by most recent first, each with per-app breakdown.
     pub fn get_today_sessions(&self) -> Result<Vec<SessionWithBreakdown>> {
         let day = today();
+        self.get_sessions_for_day(&day)
+    }
+
+    /// Return every session on `day` (YYYY-MM-DD) ordered by most recent first,
+    /// each with per-app breakdown.
+    pub fn get_sessions_for_day(&self, day: &str) -> Result<Vec<SessionWithBreakdown>> {
         let conn = self.conn.lock();
         let mut sess_stmt = conn.prepare(
-            "SELECT id, title, started_at, ended_at, label, description, rating
+            "SELECT id, title, started_at, ended_at, label, description, notes, rating, hyperfocus
              FROM sessions WHERE day = ?1 ORDER BY started_at DESC",
         )?;
-        let sessions: Vec<(i64, String, i64, Option<i64>, Option<String>, Option<String>, Option<u8>)> = sess_stmt
+        let sessions: Vec<(i64, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<u8>, i64)> = sess_stmt
             .query_map(params![day], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -402,7 +504,7 @@ impl Storage {
 
         let now = now_secs();
         let mut out = Vec::with_capacity(sessions.len());
-        for (id, title, started_at, ended_at, label, description, rating) in sessions {
+        for (id, title, started_at, ended_at, label, description, notes, rating, hyperfocus) in sessions {
             let apps = apps_stmt
                 .query_map(params![id], |row| {
                     Ok(SessionAppRow {
@@ -421,10 +523,137 @@ impl Storage {
                 apps,
                 label,
                 description,
+                notes,
                 rating,
+                hyperfocus: hyperfocus != 0,
             });
         }
         Ok(out)
+    }
+
+    /// Return every session in the given month (year, month = 1-12), each with
+    /// per-app breakdown. Filtering (by label, hyperfocus, etc.) is done on
+    /// the client so the same fetch can drive multiple views.
+    pub fn get_sessions_for_month(&self, year: i32, month: u32) -> Result<Vec<SessionWithBreakdown>> {
+        let prefix = format!("{:04}-{:02}-", year, month);
+        let like = format!("{}%", prefix);
+        let conn = self.conn.lock();
+        let mut sess_stmt = conn.prepare(
+            "SELECT id, title, started_at, ended_at, label, description, notes, rating, hyperfocus
+             FROM sessions WHERE day LIKE ?1 ORDER BY started_at ASC",
+        )?;
+        let sessions: Vec<(i64, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<u8>, i64)> = sess_stmt
+            .query_map(params![like], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut apps_stmt = conn.prepare(
+            "SELECT app, seconds FROM session_usage
+             WHERE session_id = ?1 ORDER BY seconds DESC",
+        )?;
+
+        let now = now_secs();
+        let mut out = Vec::with_capacity(sessions.len());
+        for (id, title, started_at, ended_at, label, description, notes, rating, hyperfocus) in sessions {
+            let apps = apps_stmt
+                .query_map(params![id], |row| {
+                    Ok(SessionAppRow {
+                        app: row.get(0)?,
+                        seconds: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let duration = ended_at.unwrap_or(now) - started_at;
+            out.push(SessionWithBreakdown {
+                id,
+                title,
+                started_at,
+                ended_at,
+                duration_seconds: duration.max(0),
+                apps,
+                label,
+                description,
+                notes,
+                rating,
+                hyperfocus: hyperfocus != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    // ── Daily goals ──────────────────────────────────────────
+
+    pub fn list_goals_for_day(&self, day: &str) -> Result<Vec<GoalRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, day, text, done, position, created_at
+             FROM goals WHERE day = ?1
+             ORDER BY done ASC, position ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![day], |row| {
+                Ok(GoalRow {
+                    id: row.get(0)?,
+                    day: row.get(1)?,
+                    text: row.get(2)?,
+                    done: row.get::<_, i64>(3)? != 0,
+                    position: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_goal(&self, day: &str, text: &str) -> Result<i64> {
+        let now = now_secs();
+        let conn = self.conn.lock();
+        let next_pos: i64 = conn
+            .query_row(
+                "SELECT IFNULL(MAX(position), -1) + 1 FROM goals WHERE day = ?1",
+                params![day],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        conn.execute(
+            "INSERT INTO goals(day, text, done, position, created_at) VALUES(?1, ?2, 0, ?3, ?4)",
+            params![day, text, next_pos, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn set_goal_done(&self, id: i64, done: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE goals SET done = ?1 WHERE id = ?2",
+            params![done as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_goal(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM goals WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Return every day in the given month (year, month = 1-12) that has at
+    /// least one session with a non-empty `notes` field. Result is a list of
+    /// distinct day strings (YYYY-MM-DD), sorted ascending.
+    pub fn get_days_with_notes(&self, year: i32, month: u32) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let prefix = format!("{:04}-{:02}-", year, month);
+        let like = format!("{}%", prefix);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT day FROM sessions
+             WHERE day LIKE ?1 AND notes IS NOT NULL AND TRIM(notes) <> ''
+             ORDER BY day ASC",
+        )?;
+        let days = stmt
+            .query_map(params![like], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(days)
     }
 }
 
