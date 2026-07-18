@@ -1,10 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import Chart from "chart.js/auto";
 import { marked } from "marked";
-import { Editor as TiptapEditor } from "@tiptap/core";
+import { Editor as TiptapEditor, Extension } from "@tiptap/core";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Markdown } from "tiptap-markdown";
@@ -12,12 +15,87 @@ import { Markdown } from "tiptap-markdown";
 // Sync mode so we can inline results into template strings.
 marked.setOptions({ gfm: true, breaks: true, async: false });
 
+// Extension to color hashtags in the editor as you type
+const hashtagPluginKey = new PluginKey("hashtag");
+const HashtagExtension = Extension.create({
+  name: "hashtag",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: hashtagPluginKey,
+        state: {
+          init() {
+            return DecorationSet.empty;
+          },
+          apply(tr) {
+            const { doc } = tr;
+            const decorations: Decoration[] = [];
+            const regex = /(?:^|\s)(#[a-zA-Z0-9_]+)/g;
+
+            doc.descendants((node, pos) => {
+              if (node.isText && node.text) {
+                let match;
+                while ((match = regex.exec(node.text)) !== null) {
+                  const tag = match[1];
+                  const start = pos + match.index + match[0].indexOf(tag);
+                  const end = start + tag.length;
+                  decorations.push(
+                    Decoration.inline(start, end, {
+                      class: "hashtag-tag",
+                    })
+                  );
+                }
+              }
+            });
+            return DecorationSet.create(doc, decorations);
+          },
+        },
+        props: {
+          decorations(state) {
+            return hashtagPluginKey.getState(state);
+          },
+        },
+      }),
+    ];
+  },
+});
+
 // Notes are user-authored, stored locally in the app's own SQLite; marked's
 // default output escapes text nodes. HTML embedded in a note will pass through
 // — acceptable trade-off for a single-user desktop journal.
 function renderMarkdown(text: string): string {
   try {
-    return marked.parse(text) as string;
+    const rawHtml = marked.parse(text) as string;
+    
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, "text/html");
+    
+    const walk = document.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null);
+    let node;
+    const regex = /(?:^|\s)(#[a-zA-Z0-9_]+)(?=[^a-zA-Z0-9_]|$)/g;
+    
+    const nodesToReplace: {node: Node, newHtml: string}[] = [];
+    
+    while ((node = walk.nextNode())) {
+       if (node.parentElement && (node.parentElement.tagName === 'CODE' || node.parentElement.tagName === 'PRE' || node.parentElement.tagName === 'A')) continue;
+       
+       if (node.nodeValue && regex.test(node.nodeValue)) {
+           const escaped = escapeHtml(node.nodeValue);
+           const replaced = escaped.replace(regex, (match, p1) => {
+               const prefix = match.substring(0, match.length - p1.length);
+               return `${prefix}<span class="hashtag-tag">${p1}</span>`;
+           });
+           nodesToReplace.push({ node, newHtml: replaced });
+       }
+    }
+    
+    for (const {node, newHtml} of nodesToReplace) {
+        const span = document.createElement("span");
+        span.innerHTML = newHtml;
+        node.parentNode?.replaceChild(span, node);
+    }
+    
+    return doc.body.innerHTML;
   } catch {
     return escapeHtml(text);
   }
@@ -363,6 +441,9 @@ let hyperFocusActive = localStorage.getItem("hyperFocusActive") === "true";
 let hfSwitchLog: number[] = [];   // unix timestamps of recent switches
 let hfLastWarnTime = 0;
 let hfWarnCount = 0;              // total warnings this session
+let lastPunishmentTime = 0;       // unix timestamp of the last punishment modal
+let lastDistractionNotifTime = 0;
+let distractionNotifInterval = 5 * 60;
 
 function setHyperFocus(active: boolean) {
   hyperFocusActive = active;
@@ -792,13 +873,22 @@ function renderFocusPanel(active: SessionRow | null, activeBreakdown: SessionApp
   }
 
   const liveNotesContainer = document.getElementById("live-notes-container");
+  const liveNotesToggle = document.getElementById("live-notes-toggle");
   if (liveNotesContainer) {
-    liveNotesContainer.hidden = !hyperFocusActive;
-    if (hyperFocusActive) {
+    const hasNotes = !!active.notes;
+    const showNotes = hyperFocusActive || hasNotes || manualLiveNotesVisible;
+    
+    liveNotesContainer.hidden = !showNotes;
+    if (liveNotesToggle) {
+        liveNotesToggle.style.display = showNotes ? 'none' : 'block';
+    }
+
+    if (showNotes) {
       const editor = ensureLiveNotesEditor();
       if (editor && active.id !== currentLiveNoteSessionId) {
         currentLiveNoteSessionId = active.id;
         currentLiveNotes = active.notes || "";
+        manualLiveNotesVisible = false;
         if (currentLiveNotes) editor.commands.setContent(currentLiveNotes);
         else editor.commands.clearContent();
       }
@@ -989,7 +1079,31 @@ function renderTimeline(sessions: SessionWithBreakdown[]) {
 // ── Day Overview ──────────────────────────────────────────────
 
 let cachedSessions: SessionWithBreakdown[] = [];
+let cachedUsageRows: UsageRow[] = [];
 let cachedActiveSession: SessionRow | null = null;
+let labelManuallyChanged = false;
+
+let currentPunishmentAnswer = "";
+
+function generatePunishmentQuestion(): { question: string, answer: string } {
+  const types = ["math", "math2", "prob"];
+  const type = types[Math.floor(Math.random() * types.length)];
+  
+  if (type === "math") {
+    const a = Math.floor(Math.random() * 80) + 10;
+    const b = Math.floor(Math.random() * 80) + 10;
+    return { question: `What is ${a} + ${b}?`, answer: (a + b).toString() };
+  } else if (type === "math2") {
+    const a = Math.floor(Math.random() * 12) + 2;
+    const b = Math.floor(Math.random() * 12) + 2;
+    return { question: `What is ${a} × ${b}?`, answer: (a * b).toString() };
+  } else {
+    // Probability / logic
+    const coinFlips = Math.floor(Math.random() * 3) + 2;
+    const total = Math.pow(2, coinFlips);
+    return { question: `If you flip a fair coin ${coinFlips} times, what is the probability of getting all heads? (Format: 1/X)`, answer: `1/${total}` };
+  }
+}
 
 function renderDayOverview(sessions: SessionWithBreakdown[]) {
   cachedSessions = sessions;
@@ -1143,10 +1257,12 @@ function applyWorkDayUI() {
   renderWorkTimesEdit();
   
   const focusLabelToggle = document.getElementById("focus-label-toggle");
-  if (focusLabelToggle) {
+  if (focusLabelToggle && !labelManuallyChanged) {
     const segments = focusLabelToggle.querySelectorAll(".segment") as NodeListOf<HTMLElement>;
     segments.forEach(s => s.classList.remove("active"));
-    const targetValue = settings.isWorkDay ? "Work" : "Personal";
+    const now = new Date();
+    const isWeekend = now.getDay() === 0 || now.getDay() === 6;
+    const targetValue = isWeekend ? "Personal" : (settings.isWorkDay ? "Work" : "Personal");
     const targetSegment = Array.from(segments).find(s => s.dataset.value === targetValue);
     if (targetSegment) targetSegment.classList.add("active");
   }
@@ -1301,15 +1417,86 @@ function updateDayCounters(sessions: SessionWithBreakdown[]) {
     }
   }
 
-  // ── Focus total ────────────────────────────────────────────
+  // ── Focus total & Focus Tank ───────────────────────────────
   const focusTotalEl = document.getElementById("counter-focus-total");
+  const totalFocused = sessions.reduce((sum, s) => {
+    const end = s.ended_at ?? nowSecs;
+    return sum + Math.max(0, end - s.started_at);
+  }, 0);
+  
   if (focusTotalEl) {
-    const total = sessions.reduce((sum, s) => {
-      const end = s.ended_at ?? nowSecs;
-      return sum + Math.max(0, end - s.started_at);
-    }, 0);
-    focusTotalEl.textContent = total > 0 ? formatDuration(total) : "0m";
+    focusTotalEl.textContent = totalFocused > 0 ? formatDuration(totalFocused) : "0m";
   }
+  
+  // Calculate Time Leaking (Focus Tank)
+  // Wasted = Total active screen time - total focused
+  const totalActive = cachedUsageRows.reduce((acc, row) => acc + row.seconds, 0);
+  const wastedSecs = Math.max(0, totalActive - totalFocused);
+  
+  // Potential is total wake time today
+  const totalPotential = getTotalWakingMins(settings) * 60;
+  
+  const focusPct = Math.min(100, (totalFocused / totalPotential) * 100);
+  const wastedPct = Math.min(100, (wastedSecs / totalPotential) * 100);
+  
+  const tankSolid = document.getElementById("tank-solid");
+  const tankSludge = document.getElementById("tank-sludge");
+  if (tankSolid) tankSolid.style.width = `${focusPct}%`;
+  // Sludge grows rightward, starting from where solid focus ends
+  if (tankSludge) {
+    tankSludge.style.left = `${focusPct}%`;
+    tankSludge.style.width = `${wastedPct}%`;
+  }
+}
+
+function getLocalDayStr(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function calculateStreak(stats: HeatmapStat[]): number {
+  if (!stats || stats.length === 0) return 0;
+  const map = new Map(stats.map(s => [s.day, s.focus_seconds]));
+  let streak = 0;
+  
+  let date = new Date();
+  const todayStr = getLocalDayStr(date);
+  
+  date.setDate(date.getDate() - 1);
+  const yesterdayStr = getLocalDayStr(date);
+
+  // If we focused today, the streak is alive and starts at 1
+  if ((map.get(todayStr) || 0) >= 300) {
+    streak = 1;
+    // Count backwards from yesterday
+    while (true) {
+      if ((map.get(getLocalDayStr(date)) || 0) >= 300) {
+        streak++;
+        date.setDate(date.getDate() - 1);
+      } else {
+        break;
+      }
+    }
+  } 
+  // If we haven't focused today, but focused yesterday, our streak is still "active" from yesterday
+  else if ((map.get(yesterdayStr) || 0) >= 300) {
+    streak = 1;
+    // Count backwards from the day before yesterday
+    date.setDate(date.getDate() - 1);
+    while (true) {
+      if ((map.get(getLocalDayStr(date)) || 0) >= 300) {
+        streak++;
+        date.setDate(date.getDate() - 1);
+      } else {
+        break;
+      }
+    }
+  }
+  // If neither today nor yesterday had focus, streak is 0.
+  
+  return streak;
 }
 
 /** Update only the "now" line position each second — no full re-render. */
@@ -1381,6 +1568,8 @@ async function refreshAll() {
     document.body.classList.toggle("viewing-past", !isToday);
     updateDayNavUI();
 
+    cachedUsageRows = usage;
+    
     renderUsage(usage);
     renderLimits(limits);
     renderCurrentApp(current);
@@ -1390,6 +1579,19 @@ async function refreshAll() {
     renderWeeklyView(weeklyStats, gcalWeeklyEvents);
     renderHeatmap(heatmapStats);
     renderLineChart(heatmapStats);
+    
+    // Update streak badge
+    const streak = calculateStreak(heatmapStats);
+    const streakBadge = document.getElementById("streak-badge");
+    const streakCount = document.getElementById("streak-count");
+    if (streakBadge && streakCount) {
+      if (streak > 0) {
+        streakBadge.style.display = "flex";
+        streakCount.textContent = streak.toString();
+      } else {
+        streakBadge.style.display = "none";
+      }
+    }
 
     // Real-time focus panel only reflects today. When viewing a past day the
     // panel keeps working normally so the user can still start / stop focus.
@@ -1420,9 +1622,11 @@ async function refreshAll() {
 
     // ── Focus Health Banner (only today) ──────────────────────
     const banner = document.getElementById("focus-health-banner");
-    if (banner) {
+    const dashboardBanner = document.getElementById("dashboard-health-banner");
+    if (banner || dashboardBanner) {
       if (!isToday) {
-        banner.hidden = true;
+        if (banner) banner.hidden = true;
+        if (dashboardBanner) dashboardBanner.hidden = true;
       } else {
         let todayWindowSecs = usage.reduce((sum, u) => sum + u.seconds, 0);
         let todayFocusSecs = sessions.reduce((sum, s) => sum + s.duration_seconds, 0);
@@ -1433,17 +1637,77 @@ async function refreshAll() {
            todayFocusSecs += (now - active.started_at);
         }
 
-        banner.hidden = false;
-        banner.className = "focus-health-banner";
-
-        if (todayWindowSecs >= 3600 && todayFocusSecs < todayWindowSecs * 0.4) {
-          banner.classList.add("alert");
-          banner.innerHTML = `🚨 High Distraction: You've been active for ${formatDuration(todayWindowSecs)} but only focused for ${formatDuration(todayFocusSecs)}! Get back to work!`;
-        } else if (todayFocusSecs > 0) {
-          banner.classList.add("success");
-          banner.innerHTML = `🔥 Great focus today!`;
+        const isPoorRatio = todayWindowSecs >= 3600 && todayFocusSecs < todayWindowSecs * 0.4;
+        const isPunishmentActive = !active && isPoorRatio;
+        const isSuccess = !isPoorRatio && todayFocusSecs > 0;
+        
+        let htmlContent = "";
+        let classList = "focus-health-banner";
+        
+        // ── Visual Degradation & Shaking Button ──
+        document.body.classList.toggle("theme-danger", isPunishmentActive);
+        const focusStartBtn = document.getElementById("focus-start-btn");
+        if (focusStartBtn) {
+           focusStartBtn.classList.toggle("shaking-btn", isPunishmentActive);
+        }
+        
+        if (isPoorRatio) {
+          classList += " alert";
+          htmlContent = `🚨 High Distraction: You've been active for ${formatDuration(todayWindowSecs)} but only focused for ${formatDuration(todayFocusSecs)}! Get back to work!`;
+          
+          if (!isPunishmentActive) {
+            // Reset intervals while actively focusing so it triggers again if they stop
+            lastDistractionNotifTime = 0;
+            distractionNotifInterval = 5 * 60;
+          } else {
+            const now = Math.floor(Date.now() / 1000);
+            
+            // 1. Trigger Punishment Modal
+            if (now - lastPunishmentTime > 15 * 60) {
+              const punishmentModal = document.getElementById("punishment-modal");
+              if (punishmentModal && punishmentModal.hidden) {
+                const q = generatePunishmentQuestion();
+                currentPunishmentAnswer = q.answer;
+                const questionEl = document.getElementById("punishment-question");
+                if (questionEl) questionEl.textContent = q.question;
+                
+                punishmentModal.hidden = false;
+                // Force window to front
+                const win = getCurrentWindow();
+                win.unminimize();
+                win.setFocus();
+              }
+            }
+            
+            // 2. Trigger System Notification
+            if (now - lastDistractionNotifTime > distractionNotifInterval) {
+               sendNotification({
+                   title: "🚨 High Distraction Detected",
+                   body: `You've been distracted for ${formatDuration(todayWindowSecs - todayFocusSecs)}. Start a focus session now!`
+               });
+               lastDistractionNotifTime = now;
+            }
+          }
         } else {
-          banner.hidden = true;
+          lastDistractionNotifTime = 0;
+          distractionNotifInterval = 5 * 60;
+          
+          if (isSuccess) {
+            classList += " success";
+            htmlContent = `🔥 Great focus today!`;
+          }
+        }
+
+        if (banner) {
+          banner.hidden = !isPoorRatio && !isSuccess;
+          banner.className = classList;
+          banner.innerHTML = htmlContent;
+        }
+        if (dashboardBanner) {
+          dashboardBanner.hidden = !isPoorRatio && !isSuccess;
+          dashboardBanner.className = classList;
+          dashboardBanner.innerHTML = htmlContent;
+          dashboardBanner.style.marginBottom = "16px";
         }
       }
     }
@@ -2051,6 +2315,7 @@ type NotesScope = "all" | "hyperfocus";
 type NotesLabel = "all" | "Work" | "Personal";
 let notesFilterScope: NotesScope = "all";
 let notesFilterLabel: NotesLabel = "all";
+let notesFilterTag: string = "all";
 
 // Sessions for the currently-viewed month. Cached so filter changes don't
 // re-hit the backend.
@@ -2067,7 +2332,16 @@ function passesNotesFilter(s: SessionWithBreakdown): boolean {
     const lbl = (s.label ?? "").toLowerCase();
     if (lbl !== notesFilterLabel.toLowerCase()) return false;
   }
+  if (notesFilterTag !== "all") {
+    const note = noteText(s);
+    const regex = new RegExp(`(?:^|\\s)(${escapeHtmlRegex(notesFilterTag)})(?=[^a-zA-Z0-9_]|$)`, 'i');
+    if (!regex.test(note)) return false;
+  }
   return true;
+}
+
+function escapeHtmlRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 const MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -2092,6 +2366,37 @@ async function loadNotesMonth() {
     grid.innerHTML = `<p class="empty">Failed to load notes: ${escapeHtml(String(e))}</p>`;
     return;
   }
+
+  // Extract unique tags
+  const allTags = new Set<string>();
+  const regex = /(?:^|\s)(#[a-zA-Z0-9_]+)/g;
+  notesMonthSessions.forEach(s => {
+      const note = noteText(s);
+      let match;
+      while ((match = regex.exec(note)) !== null) {
+          allTags.add(match[1]);
+      }
+  });
+
+  const tagGroup = document.getElementById("notes-filter-tags");
+  if (tagGroup) {
+      const sortedTags = Array.from(allTags).sort();
+      let html = `<button type="button" class="filter-chip ${notesFilterTag === 'all' ? 'active' : ''}" data-value="all">Any Tag</button>`;
+      sortedTags.forEach(t => {
+          html += `<button type="button" class="filter-chip ${notesFilterTag === t ? 'active' : ''}" data-value="${t}">${escapeHtml(t)}</button>`;
+      });
+      tagGroup.innerHTML = html;
+      
+      tagGroup.querySelectorAll<HTMLButtonElement>(".filter-chip").forEach((chip) => {
+         chip.addEventListener("click", () => {
+             tagGroup.querySelectorAll(".filter-chip").forEach((c) => c.classList.remove("active"));
+             chip.classList.add("active");
+             notesFilterTag = chip.getAttribute("data-value") ?? "all";
+             renderNotesMonth();
+         });
+      });
+  }
+
   renderNotesMonth();
 }
 
@@ -2225,6 +2530,7 @@ let editSessionEditor: TiptapEditor | null = null;
 let liveNotesEditor: TiptapEditor | null = null;
 let currentLiveNotes = "";
 let currentLiveNoteSessionId: number | null = null;
+let manualLiveNotesVisible = false;
 
 function ensureLiveNotesEditor(): TiptapEditor | null {
   if (liveNotesEditor) return liveNotesEditor;
@@ -2236,6 +2542,7 @@ function ensureLiveNotesEditor(): TiptapEditor | null {
       StarterKit,
       Markdown.configure({ html: false, breaks: true, tightLists: true }),
       Placeholder.configure({ placeholder: "Capture thoughts live..." }),
+      HashtagExtension,
     ],
     content: "",
     editorProps: {
@@ -2263,6 +2570,7 @@ function ensureEditSessionEditor(): TiptapEditor | null {
       StarterKit,
       Markdown.configure({ html: false, breaks: true, tightLists: true }),
       Placeholder.configure({ placeholder: "What did you focus on?" }),
+      HashtagExtension,
     ],
     content: "",
     editorProps: {
@@ -2286,6 +2594,7 @@ function ensureReflectionEditor(saveBtn: HTMLButtonElement | null, requiredRef: 
       StarterKit,
       Markdown.configure({ html: false, breaks: true, tightLists: true }),
       Placeholder.configure({ placeholder: OPTIONAL_PLACEHOLDER }),
+      HashtagExtension,
     ],
     content: "",
     editorProps: {
@@ -2396,6 +2705,26 @@ function getReflectionMarkdown(): string {
 
 window.addEventListener("DOMContentLoaded", () => {
 
+  // ── Punishment Modal ──
+  const punishmentModal = document.getElementById("punishment-modal");
+  const punishmentInput = document.getElementById("punishment-input") as HTMLInputElement | null;
+  const punishmentDismissBtn = document.getElementById("punishment-dismiss-btn") as HTMLButtonElement | null;
+  
+  if (punishmentInput && punishmentDismissBtn) {
+    punishmentInput.addEventListener("input", () => {
+      punishmentDismissBtn.disabled = punishmentInput.value.trim().toLowerCase() !== currentPunishmentAnswer.toLowerCase();
+    });
+    
+    punishmentDismissBtn.addEventListener("click", () => {
+      if (punishmentModal) {
+        punishmentModal.hidden = true;
+        punishmentInput.value = "";
+        punishmentDismissBtn.disabled = true;
+        lastPunishmentTime = Math.floor(Date.now() / 1000);
+      }
+    });
+  }
+
   // ── Existing focus session controls ─────────────────────────
 
   const limitForm   = document.getElementById("limit-form")   as HTMLFormElement | null;
@@ -2416,6 +2745,7 @@ window.addEventListener("DOMContentLoaded", () => {
       if (target.classList.contains("segment")) {
         focusLabelToggle.querySelectorAll(".segment").forEach(s => s.classList.remove("active"));
         target.classList.add("active");
+        labelManuallyChanged = true;
       }
     });
   }
@@ -2488,6 +2818,13 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  const liveNotesToggleBtn = document.getElementById("live-notes-toggle");
+  liveNotesToggleBtn?.addEventListener("click", (e) => {
+    e.preventDefault();
+    manualLiveNotesVisible = true;
+    refreshAll();
+  });
+
   const descToggle = document.getElementById("focus-desc-toggle");
   descToggle?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -2509,6 +2846,7 @@ window.addEventListener("DOMContentLoaded", () => {
     try {
       await invoke("start_session", { title, label, description, hyperfocus: hyperFocusActive });
       focusTitle.value = "";
+      labelManuallyChanged = false; // Reset after starting a session
       if (focusDesc) {
         focusDesc.value = "";
         focusDesc.hidden = true;
@@ -2584,34 +2922,47 @@ window.addEventListener("DOMContentLoaded", () => {
 
   focusStopBtn?.addEventListener("click", async () => {
     try {
-      if (pausedFocusSession) {
-         savePausedSession(null);
-         pausedFocusSession = null;
-         await refreshAll();
-         showToast("Focus session ended");
-         return;
-      }
+      const originalText = focusStopBtn.textContent;
+      focusStopBtn.classList.add("focus-stop-success");
+      focusStopBtn.textContent = "✓ Done!";
       
-      const activeSession = cachedSessions.find((s) => s.ended_at === null);
-      if (activeSession && currentLiveNotes) {
-          try {
-              await invoke("update_session", {
-                  id: activeSession.id,
-                  title: activeSession.title,
-                  label: activeSession.label,
-                  description: activeSession.description,
-                  notes: currentLiveNotes,
-                  rating: activeSession.rating
-              });
-          } catch (e) { console.error("Failed to save live notes before stop", e); }
-      }
-      
-      const stoppedId: number | null = await invoke("stop_session");
-      await refreshAll();
-      showToast("Focus session ended");
-      if (stoppedId) {
-          openReflectionModal(stoppedId);
-      }
+      setTimeout(async () => {
+        focusStopBtn.classList.remove("focus-stop-success");
+        if (originalText) focusStopBtn.textContent = originalText;
+        
+        // Grant a 15 minute grace period before any distraction punishments can trigger
+        lastPunishmentTime = Math.floor(Date.now() / 1000);
+        lastDistractionNotifTime = Math.floor(Date.now() / 1000);
+        
+        if (pausedFocusSession) {
+           savePausedSession(null);
+           pausedFocusSession = null;
+           await refreshAll();
+           showToast("Focus session ended");
+           return;
+        }
+        
+        const activeSession = cachedSessions.find((s) => s.ended_at === null);
+        if (activeSession && currentLiveNotes) {
+            try {
+                await invoke("update_session", {
+                    id: activeSession.id,
+                    title: activeSession.title,
+                    label: activeSession.label,
+                    description: activeSession.description,
+                    notes: currentLiveNotes,
+                    rating: activeSession.rating
+                });
+            } catch (e) { console.error("Failed to save live notes before stop", e); }
+        }
+        
+        const stoppedId: number | null = await invoke("stop_session");
+        await refreshAll();
+        showToast("Focus session ended");
+        if (stoppedId) {
+            openReflectionModal(stoppedId);
+        }
+      }, 600);
     } catch (e) { showToast(`Failed: ${e}`, "error"); }
   });
 
@@ -2698,6 +3049,7 @@ window.addEventListener("DOMContentLoaded", () => {
   workDayToggle?.addEventListener("click", () => {
     settings.isWorkDay = !settings.isWorkDay;
     saveSettings(settings);
+    labelManuallyChanged = false;
     applyWorkDayUI();
     renderDayBar(cachedSessions);
     updateDayCounters(cachedSessions);
@@ -3079,10 +3431,18 @@ window.addEventListener("DOMContentLoaded", () => {
   // ── Global Keyboard Shortcuts ──────────────
   // Handles Esc for dismissing modals, and app-level keyboard shortcuts
   // (Start/Stop focus, Work controls, etc.)
+  let lastGTime = 0;
+
   document.addEventListener("keydown", (e) => {
-    // 1. Unmodified Keys
+    const activeNode = document.activeElement?.nodeName.toLowerCase();
+    const isEditable = activeNode === "input" || activeNode === "textarea" || document.activeElement?.getAttribute("contenteditable") === "true";
+
+    // 1. Unmodified Keys & Shift Modifiers
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
       if (e.key === "Escape") {
+        if (isEditable && document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
         const hfOverlay = document.getElementById("hyperfocus-overlay");
         if (hfOverlay && !hfOverlay.hidden) {
           dismissHyperFocusOverlay();
@@ -3106,14 +3466,71 @@ window.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      // / to focus input (Vim search style), but ignore if already typing
-      if (e.key === "/") {
-        const activeNode = document.activeElement?.nodeName.toLowerCase();
-        const isEditable = activeNode === "input" || activeNode === "textarea" || document.activeElement?.getAttribute("contenteditable") === "true";
-        if (!isEditable) {
+      if (!isEditable) {
+        if (e.key === "/") {
           e.preventDefault();
           document.getElementById("focus-title")?.focus();
           return;
+        }
+
+        switch (e.key) {
+          case "j":
+            window.scrollBy({ top: 100, behavior: "smooth" });
+            break;
+          case "k":
+            window.scrollBy({ top: -100, behavior: "smooth" });
+            break;
+          case "G":
+            window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+            break;
+          case "g": {
+            const now = Date.now();
+            if (now - lastGTime < 500) {
+              window.scrollTo({ top: 0, behavior: "smooth" });
+              lastGTime = 0;
+            } else {
+              lastGTime = now;
+            }
+            break;
+          }
+          case "h":
+            document.getElementById("day-prev")?.click();
+            break;
+          case "l":
+            document.getElementById("day-next")?.click();
+            break;
+          case "i": {
+            const activeEl = document.getElementById("focus-active");
+            if (activeEl && !activeEl.hidden) {
+              e.preventDefault();
+              document.getElementById("live-notes-toggle")?.click();
+              setTimeout(() => {
+                const pm = document.querySelector("#live-notes-editor .ProseMirror") as HTMLElement;
+                if (pm) pm.focus();
+              }, 50);
+            }
+            break;
+          }
+          case "J": {
+            const tabs = Array.from(document.querySelectorAll<HTMLElement>(".tab-btn"));
+            const activeIdx = tabs.findIndex(t => t.classList.contains("active"));
+            if (activeIdx > 0) {
+              tabs[activeIdx - 1].click();
+            } else if (activeIdx === 0) {
+              tabs[tabs.length - 1].click();
+            }
+            break;
+          }
+          case "K": {
+            const tabs = Array.from(document.querySelectorAll<HTMLElement>(".tab-btn"));
+            const activeIdx = tabs.findIndex(t => t.classList.contains("active"));
+            if (activeIdx !== -1 && activeIdx < tabs.length - 1) {
+              tabs[activeIdx + 1].click();
+            } else if (activeIdx !== -1) {
+              tabs[0].click();
+            }
+            break;
+          }
         }
       }
     }

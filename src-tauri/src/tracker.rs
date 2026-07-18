@@ -58,6 +58,29 @@ const GENERIC_TITLES: &[&str] = &[
     "",
 ];
 
+#[cfg(target_os = "windows")]
+fn get_idle_time_secs() -> u64 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut lii).as_bool() {
+            let ticks_now = GetTickCount();
+            return (ticks_now.wrapping_sub(lii.dwTime) / 1000) as u64;
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_idle_time_secs() -> u64 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CurrentApp {
     pub app: String,
@@ -99,30 +122,32 @@ impl Tracker {
     }
 
     fn tick(&self) {
-        let (app_name, title) = match active_win_pos_rs::get_active_window() {
-            Ok(win) => {
-                let name = normalize_app_name(&win.app_name, &win.process_path);
-                (name, win.title)
+        let (tracking_key, title) = if get_idle_time_secs() >= 180 {
+            ("Idle".to_string(), "Away from keyboard".to_string())
+        } else {
+            let (app_name, title) = match active_win_pos_rs::get_active_window() {
+                Ok(win) => {
+                    let name = normalize_app_name(&win.app_name, &win.process_path);
+                    (name, win.title)
+                }
+                Err(_) => return,
+            };
+
+            if app_name.is_empty() {
+                return;
             }
-            Err(_) => return,
+
+            let key = browser_site_key(&app_name, &title).unwrap_or_else(|| app_name.clone());
+            (key, title)
         };
-
-        if app_name.is_empty() {
-            return;
-        }
-
-        // For browsers, derive a site-level key from the window title.
-        // e.g.  app="Google Chrome"  title="YouTube - Google Chrome"
-        //   →   tracking_key = "YouTube (Chrome)"
-        // Falls back to plain app name for non-browser windows or unrecognised titles.
-        let tracking_key = browser_site_key(&app_name, &title)
-            .unwrap_or_else(|| app_name.clone());
 
         {
             let mut cur = self.current.write();
-            cur.app   = tracking_key.clone();
+            cur.app = tracking_key.clone();
             cur.title = title.clone();
         }
+
+
 
         if let Err(e) = self.storage.add_seconds(&tracking_key, POLL_INTERVAL_SECS as i64) {
             eprintln!("[tracker] failed to record usage: {e}");

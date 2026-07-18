@@ -2469,3 +2469,326 @@ textarea:focus {
 
 .goal-item:hover .goal-del { opacity: 1; }
 .goal-del:hover { color: var(--rose); }
+
+/* ── Danger Theme ───────────────────────────────────────────── */
+body.theme-danger {
+  --bg: #450a0a;
+  --surface-1: #7f1d1d;
+  --surface-2: #991b1b;
+  --surface-3: #b91c1c;
+  --border: #dc2626;
+  --border-2: #ef4444;
+  --text: #fecaca;
+  --text-2: #fee2e2;
+  --text-3: #fef2f2;
+}
+
+@keyframes shake-intense {
+  0% { transform: translate(1px, 1px) rotate(0deg); }
+  10% { transform: translate(-1px, -2px) rotate(-1deg); }
+  20% { transform: translate(-3px, 0px) rotate(1deg); }
+  30% { transform: translate(3px, 2px) rotate(0deg); }
+  40% { transform: translate(1px, -1px) rotate(1deg); }
+  50% { transform: translate(-1px, 2px) rotate(-1deg); }
+  60% { transform: translate(-3px, 1px) rotate(0deg); }
+  70% { transform: translate(3px, 1px) rotate(-1deg); }
+  80% { transform: translate(-1px, -1px) rotate(1deg); }
+  90% { transform: translate(1px, 2px) rotate(0deg); }
+  100% { transform: translate(1px, -2px) rotate(-1deg); }
+}
+
+.shaking-btn {
+  animation: shake-intense 0.5s infinite;
+  box-shadow: 0 0 15px rgba(239, 68, 68, 0.6);
+  border: 1px solid #ef4444 !important;
+  background-color: #dc2626 !important;
+}
+
+/* ── Streaks & Focus Tank ───────────────────────────── */
+.streak-badge {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.2);
+  animation: pulse-streak 3s infinite;
+}
+.streak-icon { margin-right: 4px; }
+@keyframes pulse-streak {
+  0% { box-shadow: 0 0 5px rgba(239, 68, 68, 0.1); }
+  50% { box-shadow: 0 0 15px rgba(239, 68, 68, 0.4); }
+  100% { box-shadow: 0 0 5px rgba(239, 68, 68, 0.1); }
+}
+@keyframes pop-success {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.1); background-color: var(--sage); color: #fff; border-color: var(--sage); }
+  100% { transform: scale(1); background-color: var(--sage); color: #fff; border-color: var(--sage); }
+}
+.focus-stop-success {
+  animation: pop-success 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards !important;
+}
+.focus-tank-container {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: 12px;
+}
+.focus-tank {
+  width: 160px;
+  height: 16px;
+  background: var(--surface-3);
+  border-radius: var(--r-full);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  position: relative;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.2);
+}
+.focus-tank-sludge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--rose);
+  z-index: 20;
+  pointer-events: none;
+}
+.now-indicator::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--rose);
+}
+
+/* ── Daily goals panel ────────────────────────────────────────── */
+
+.goals-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.goals-form input[type="text"] {
+  flex: 1;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.goals-form input[type="text"]:focus {
+  border-color: var(--border-2);
+}
+
+.goals-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.goals-list .empty {
+  color: var(--text-3);
+  font-size: 13px;
+  padding: 6px 2px;
+  font-style: italic;
+}
+
+.goal-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.goal-item:hover { border-color: var(--border-2); }
+
+.goal-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.goal-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--lavender, #9b8bf4);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.goal-text {
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.goal-item.done .goal-text {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+
+.goal-item.done { opacity: 0.75; }
+
+.goal-del {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s;
+}
+
+.goal-item:hover .goal-del { opacity: 1; }
+.goal-del:hover { color: var(--rose); }
+
+/* ── Danger Theme ───────────────────────────────────────────── */
+body.theme-danger {
+  --bg: #450a0a;
+  --surface-1: #7f1d1d;
+  --surface-2: #991b1b;
+  --surface-3: #b91c1c;
+  --border: #dc2626;
+  --border-2: #ef4444;
+  --text: #fecaca;
+  --text-2: #fee2e2;
+  --text-3: #fef2f2;
+}
+
+@keyframes shake-intense {
+  0% { transform: translate(1px, 1px) rotate(0deg); }
+  10% { transform: translate(-1px, -2px) rotate(-1deg); }
+  20% { transform: translate(-3px, 0px) rotate(1deg); }
+  30% { transform: translate(3px, 2px) rotate(0deg); }
+  40% { transform: translate(1px, -1px) rotate(1deg); }
+  50% { transform: translate(-1px, 2px) rotate(-1deg); }
+  60% { transform: translate(-3px, 1px) rotate(0deg); }
+  70% { transform: translate(3px, 1px) rotate(-1deg); }
+  80% { transform: translate(-1px, -1px) rotate(1deg); }
+  90% { transform: translate(1px, 2px) rotate(0deg); }
+  100% { transform: translate(1px, -2px) rotate(-1deg); }
+}
+
+.shaking-btn {
+  animation: shake-intense 0.5s infinite;
+  box-shadow: 0 0 15px rgba(239, 68, 68, 0.6);
+  border: 1px solid #ef4444 !important;
+  background-color: #dc2626 !important;
+}
+
+/* ── Streaks & Focus Tank ───────────────────────────── */
+.streak-badge {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.2);
+  animation: pulse-streak 3s infinite;
+}
+.streak-icon { margin-right: 4px; }
+@keyframes pulse-streak {
+  0% { box-shadow: 0 0 5px rgba(239, 68, 68, 0.1); }
+  50% { box-shadow: 0 0 15px rgba(239, 68, 68, 0.4); }
+  100% { box-shadow: 0 0 5px rgba(239, 68, 68, 0.1); }
+}
+@keyframes pop-success {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.1); background-color: var(--sage); color: #fff; border-color: var(--sage); }
+  100% { transform: scale(1); background-color: var(--sage); color: #fff; border-color: var(--sage); }
+}
+.focus-stop-success {
+  animation: pop-success 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards !important;
+}
+.focus-tank-container {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: 12px;
+}
+.focus-tank {
+  width: 160px;
+  height: 16px;
+  background: var(--surface-3);
+  border-radius: var(--r-full);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  position: relative;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.2);
+}
+.focus-tank-sludge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: linear-gradient(to right, #7f1d1d, #ef4444);
+  transition: width 1s ease, left 1s ease;
+  z-index: 1;
+}
+.focus-tank-solid {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: linear-gradient(to right, #064e3b, #10b981);
+  transition: width 1s ease;
+  z-index: 2;
+}
+
+/* ── Live Notes Hashtags ───────────────────────────────────── */
+.hashtag-tag {
+  color: var(--lavender, #9b8bf4);
+  background-color: rgba(155, 139, 244, 0.15);
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  margin: 0 2px;
+  display: inline-block;
+}
+
+/* ── Punishment Input ───────────────────────────────────── */
+.punishment-input {
+  width: 100%;
+  padding: 12px 16px;
+  background-color: var(--surface-1);
+  border: 2px solid var(--border-2);
+  border-radius: 8px;
+  color: var(--text-1);
+  font-size: 16px;
+  font-weight: 600;
+  text-align: center;
+  outline: none;
+  transition: all 0.2s ease;
+  margin-top: 8px;
+}
+
+.punishment-input:focus {
+  border-color: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2);
+}

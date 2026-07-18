@@ -37,6 +37,7 @@
       <div class="tab-content active" id="tab-dashboard">
       <div class="dashboard-grid">
         <div class="dashboard-col-left">
+          <div id="dashboard-health-banner" hidden></div>
           <!-- ── Focus session control ── -->
           <section class="panel focus-panel">
         <div id="focus-idle">
@@ -47,7 +48,7 @@
                 <button type="button" class="segment active" data-value="Work">Work</button>
                 <button type="button" class="segment" data-value="Personal">Personal</button>
               </div>
-              <button type="submit" class="primary-btn">Start focus</button>
+              <button type="submit" id="focus-start-btn" class="primary-btn">Start focus</button>
             </div>
             <div id="focus-desc-toggle-wrapper">
               <a href="#" id="focus-desc-toggle" class="focus-desc-toggle">+ Add description</a>
@@ -69,7 +70,7 @@
               <button id="focus-stop" class="ghost-btn danger" title="Stop Focus (Cmd/Ctrl+C)">Stop</button>
             </div>
           </div>
-          <div class="hyperfocus-toggle-row">
+          <div class="hyperfocus-toggle-row" style="display: flex; align-items: center; width: 100%;">
             <span class="hyperfocus-toggle-label">⚡ Hyper Focus</span>
             <button
               id="hyperfocus-toggle"
@@ -78,6 +79,7 @@
               aria-checked="false"
               title="Warn me harshly when I switch windows/tabs too much"
             ><span class="toggle-thumb"></span></button>
+            <a href="#" id="live-notes-toggle" class="focus-desc-toggle" style="margin-left: auto; display: none;">+ Add live notes</a>
           </div>
           <div id="live-notes-container" hidden style="margin-top: 16px;">
             <div style="font-size: 11px; font-weight: 600; color: var(--text-2); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px;">Live Notes</div>
@@ -104,7 +106,12 @@
               <span class="day-date" id="day-date"></span>
             </div>
           </div>
-          <label class="work-day-row">
+          <div style="display: flex; align-items: center; gap: 16px;">
+            <div class="streak-badge" id="streak-badge" style="display: none;">
+              <span class="streak-icon">🔥</span>
+              <span id="streak-count">0</span>-Day Streak
+            </div>
+            <label class="work-day-row">
             <span class="work-day-label" id="work-day-label">Work day</span>
             <button
               id="work-day-toggle"
@@ -113,7 +120,8 @@
               aria-checked="false"
               title="Toggle work day mode"
             ><span class="toggle-thumb"></span></button>
-          </label>
+            </label>
+          </div>
         </div>
 
         <!-- Work controls (manual tracking) -->
@@ -137,6 +145,12 @@
           <div class="day-counter">
             <div class="counter-val" id="counter-focus-total">0m</div>
             <div class="counter-lbl">Focus today</div>
+          </div>
+          <div class="day-counter focus-tank-container" title="Fills up with focus, gets corrupted by distractions">
+            <div class="focus-tank">
+              <div class="focus-tank-sludge" id="tank-sludge" style="width: 0%"></div>
+              <div class="focus-tank-solid" id="tank-solid" style="width: 0%"></div>
+            </div>
           </div>
         </div>
 
@@ -390,6 +404,9 @@
                 <button type="button" class="filter-chip" data-value="Work">Work</button>
                 <button type="button" class="filter-chip" data-value="Personal">Personal</button>
               </div>
+              <div class="filter-group" id="notes-filter-tags" data-filter="tag">
+                <button type="button" class="filter-chip active" data-value="all">Any Tag</button>
+              </div>
             </div>
             <div class="notes-cal-weekdays">
               <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
@@ -590,7 +607,22 @@
           </section>
         </div>
       </div>
-
     </main>
+
+    <!-- ── Punishment Modal ── -->
+    <div id="punishment-modal" class="modal-overlay" hidden>
+      <div class="modal-content punishment-modal-content" style="max-width: 400px; text-align: center;">
+        <h2 style="color: #ef4444; font-size: 20px; font-weight: 700; margin-bottom: 12px;">🚨 Wake Up! 🚨</h2>
+        <p style="margin-bottom: 24px; color: var(--text-2);">
+          You've been distracted for too long. To continue, solve this problem:
+          <br/><br/>
+          <strong id="punishment-question" style="color: var(--text-1); user-select: none; font-size: 16px;">Loading...</strong>
+        </p>
+        <input type="text" id="punishment-input" class="punishment-input" placeholder="Type your answer here..." autocomplete="off" />
+        <div class="modal-actions" style="margin-top: 24px;">
+          <button id="punishment-dismiss-btn" class="primary-btn danger" disabled style="width: 100%;">Dismiss</button>
+        </div>
+      </div>
+    </div>
   </body>
 </html>
